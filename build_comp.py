@@ -27,8 +27,8 @@ WHERE IT LOOKS (bare filenames -- just the name, no folders)
     2. next to the spec file (timeline mode)
     3. the usual folder for that kind of file:
        clips -> /home/phishy/tng-vialle/
-       images -> /home/phishy/comp-inputs/
-    4. the other folder (so a clip sitting in comp-inputs, or an
+       images -> /home/phishy/random-inputs/
+    4. the other folder (so a clip sitting in random-inputs, or an
        image sitting in tng-vialle, still works)
   So you can keep your files wherever you like -- next to the spec,
   in the usual folders, or pass a full path. Output goes to
@@ -58,10 +58,13 @@ RANDOM (point at folders, it picks everything)
   python3 build_comp.py random --chunks 8
   That builds 8 random chunks (120s) out of the usual folders:
   clips from /home/phishy/tng-vialle/, stills from
-  /home/phishy/comp-inputs/. Point at other folders with
+  /home/phishy/random-inputs/. Point at other folders with
   --clips-dir / --images-dir. Use --seed N to get the same random
   comp again. The script prints the layout it picked for each chunk,
   so you can copy that into a spec file if you want to re-run it.
+  The curated short-clip pool lives in /home/phishy/random-inputs/
+  -- drop new clips and stills in there and point --clips-dir and
+  --images-dir at it to spin a comp out of just that pool.
 
 EXAMPLE SPEC FILE (timeline.txt)
   # 3 chunks of doubles (45s), a quad, then triples with a pic each
@@ -125,7 +128,7 @@ from datetime import datetime
 DEFAULT_CHUNK = 15  # seconds per chunk
 
 CLIPS_DIR = "/home/phishy/tng-vialle"
-IMAGES_DIR = "/home/phishy/comp-inputs"
+IMAGES_DIR = "/home/phishy/random-inputs"
 JF_FFMPEG_DIR = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
@@ -169,7 +172,7 @@ def resolve(name, folder, spec_dir=None, other_folder=None):
     1. the name as given (full/relative path, or a file in the cwd)
     2. next to the spec file (spec mode)
     3. the usual folder for this kind of file (clips or images)
-    4. the other folder (so a clip in comp-inputs, or an image in
+    4. the other folder (so a clip in random-inputs, or an image in
        tng-vialle, still works)
     Returns the first path that exists. If none exists, returns the
     usual-folder path so the error message shows where it looked."""
@@ -776,7 +779,7 @@ def main():
                          "(default: /home/phishy/tng-vialle)")
     ap.add_argument("--images-dir", metavar="DIR", default=None,
                     help="folder bare image filenames are looked up in "
-                         "(default: /home/phishy/comp-inputs)")
+                         "(default: /home/phishy/random-inputs)")
     ap.add_argument("--left", metavar="PATH",
                     help="synced climax: buildup clip, left panel")
     ap.add_argument("--right", metavar="PATH",
@@ -822,7 +825,7 @@ def main():
         rand_ap.add_argument("--clips-dir", metavar="DIR", default=None,
                              help="folder of clips (default: tng-vialle)")
         rand_ap.add_argument("--images-dir", metavar="DIR", default=None,
-                             help="folder of stills (default: comp-inputs)")
+                             help="folder of stills (default: random-inputs)")
         rand_ap.add_argument("--output", metavar="PATH",
                              help="output file (default: random-<date>.mp4)")
         rand_ap.add_argument("--seed", type=int, default=None,

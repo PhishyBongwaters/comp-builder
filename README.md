@@ -20,7 +20,7 @@ and keeps every layout on the same grid, so cuts land cleanly.
 | What | Folder | How it finds it |
 |---|---|---|
 | Video clips | `/home/phishy/tng-vialle/` | Just give the filename |
-| Center images | `/home/phishy/comp-inputs/` | Just give the filename |
+| Center images | `/home/phishy/random-inputs/` | Just give the filename |
 | Output | `/home/phishy/tng-vialle/` | Unless you give a full path |
 
 You can pass full paths anywhere instead of bare filenames. A bare
@@ -29,8 +29,8 @@ filename is looked up in this order, first hit wins:
 1. the folder you're in right now
 2. next to the spec file (timeline mode)
 3. the usual folder for that kind of file (clips → tng-vialle,
-   images → comp-inputs)
-4. the other folder (so a clip sitting in comp-inputs, or an image
+   images → random-inputs)
+4. the other folder (so a clip sitting in random-inputs, or an image
    sitting in tng-vialle, still works)
 
 Override the usual folders with `--clips-dir` / `--images-dir`.
@@ -53,7 +53,7 @@ python3 build_comp.py random --chunks 8
 ```
 
 Builds 8 random chunks (120s) out of the usual folders: clips from
-`/home/phishy/tng-vialle/`, stills from `/home/phishy/comp-inputs/`.
+`/home/phishy/tng-vialle/`, stills from `/home/phishy/random-inputs/`.
 Point at other folders with `--clips-dir` / `--images-dir` — for
 example `--clips-dir /home/phishy/random-inputs/` to spin a comp out
 of the curated short-clip pool. `--seed N` gives you the same random
@@ -66,7 +66,7 @@ re-run it.
 | `--chunks N` | How many chunks to build | 8 (= 120s) |
 | `--chunk SECONDS` | Seconds per chunk | 15 |
 | `--clips-dir DIR` | Folder of clips | tng-vialle |
-| `--images-dir DIR` | Folder of stills | comp-inputs |
+| `--images-dir DIR` | Folder of stills | random-inputs |
 | `--output PATH` | Output filename | `random-<date>.mp4` |
 | `--seed N` | Random seed — same seed, same comp | — |
 
@@ -144,7 +144,7 @@ where every `triple` line names its own picture.
 | `--climax PATH ...` | Synced climax: one or more climax clips, one per triple chunk | required (no --spec) |
 | `--centers PATH ...` | Synced climax: images (or videos — one frame is pulled out) for triple centers, alternating | required (no --spec) |
 | `--clips-dir DIR` | Folder bare clip filenames are looked up in | `/home/phishy/tng-vialle/` |
-| `--images-dir DIR` | Folder bare image filenames are looked up in | `/home/phishy/comp-inputs/` |
+| `--images-dir DIR` | Folder bare image filenames are looked up in | `/home/phishy/random-inputs/` |
 | `--doubles N` | Synced climax: buildup chunks | 6 (= 90s) |
 | `--output PATH` | Output filename | `synced-climax-<date>.mp4` |
 | `--rotate SUBSTR` | Center images whose filename contains SUBSTR get rotated 90° clockwise first; repeatable | — |
@@ -205,7 +205,7 @@ systemctl --user restart jellyfin
   The error tells you the line number.
 - `unreadable: ...`: a file couldn't be probed as a video or an
   image. Make sure the filename is right — the script checks the
-  folder you're in, next to the spec, then tng-vialle and comp-inputs.
+  folder you're in, next to the spec, then tng-vialle and random-inputs.
 
 ## What stays out of the centers
 
