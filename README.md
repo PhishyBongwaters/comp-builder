@@ -23,7 +23,28 @@ and keeps every layout on the same grid, so cuts land cleanly.
 | Center images | `/home/phishy/comp-inputs/` | Just give the filename |
 | Output | `/home/phishy/tng-vialle/` | Unless you give a full path |
 
-You can pass full paths anywhere instead of bare filenames.
+You can pass full paths anywhere instead of bare filenames. A bare
+filename is looked up in this order, first hit wins:
+
+1. the folder you're in right now
+2. next to the spec file (timeline mode)
+3. the usual folder for that kind of file (clips → tng-vialle,
+   images → comp-inputs)
+4. the other folder (so a clip sitting in comp-inputs, or an image
+   sitting in tng-vialle, still works)
+
+Override the usual folders with `--clips-dir` / `--images-dir`.
+
+## Images and videos are interchangeable
+
+It doesn't care if a file is a still image or a video:
+
+- an image in a video slot (`single` / `double` / `double-h` /
+  `quad`, or a triple's side) just holds still for the whole chunk
+- a video in an image slot (a triple/corners center, or `--centers`)
+  has one frame pulled out of it (2s in) and that frame is the still
+
+So you can drop a photo into a quad, or use a clip as a center.
 
 ## Two ways to build
 
@@ -97,7 +118,9 @@ where every `triple` line names its own picture.
 | `--left PATH` | Synced climax: buildup clip, left panel | required (no --spec) |
 | `--right PATH` | Synced climax: buildup clip, right panel | required (no --spec) |
 | `--climax PATH ...` | Synced climax: one or more climax clips, one per triple chunk | required (no --spec) |
-| `--centers PATH ...` | Synced climax: still images for triple centers, alternating | required (no --spec) |
+| `--centers PATH ...` | Synced climax: images (or videos — one frame is pulled out) for triple centers, alternating | required (no --spec) |
+| `--clips-dir DIR` | Folder bare clip filenames are looked up in | `/home/phishy/tng-vialle/` |
+| `--images-dir DIR` | Folder bare image filenames are looked up in | `/home/phishy/comp-inputs/` |
 | `--doubles N` | Synced climax: buildup chunks | 6 (= 90s) |
 | `--output PATH` | Output filename | `synced-climax-<date>.mp4` |
 | `--rotate SUBSTR` | Center images whose filename contains SUBSTR get rotated 90° clockwise first; repeatable | — |
@@ -147,17 +170,18 @@ systemctl --user restart jellyfin
 
 - `FAIL chunk ...` with an ffmpeg error: the clip it was reading is
   probably unreadable or the wrong format. Check it with ffprobe.
-- `ERROR: need at least one center still`: one of the `--centers`
-  files wasn't found or wasn't an image. Check the filename and that
-  it's in `/home/phishy/comp-inputs/`.
-- `WARNING: --centers skipping non-image: ...`: that file was skipped
+- `ERROR: need at least one center still`: none of the `--centers`
+  files could be found or read as an image or a video. Check the
+  filenames.
+- `WARNING: --centers skipping unreadable: ...`: that file was skipped
   and the build used the rest. If all of them get skipped, the build
   stops with the error above.
 - `ERROR spec line N: ...`: the spec file has a bad line — wrong
   layout name, or the wrong number of clips/images for that layout.
   The error tells you the line number.
-- `unreadable: ...`: a clip file couldn't be probed. Make sure it's a
-  real video file in `/home/phishy/tng-vialle/`.
+- `unreadable: ...`: a file couldn't be probed as a video or an
+  image. Make sure the filename is right — the script checks the
+  folder you're in, next to the spec, then tng-vialle and comp-inputs.
 
 ## What stays out of the centers
 

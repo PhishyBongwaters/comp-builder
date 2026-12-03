@@ -18,12 +18,28 @@ TWO WAYS TO BUILD
      No buildup, no climax required -- arrange them however you like.
      Use --spec.
 
-WHERE IT LOOKS
-  Clips:  /home/phishy/tng-vialle/   (just give the filename)
-  Images: /home/phishy/comp-inputs/  (just give the filename)
-  Output goes to /home/phishy/tng-vialle/ unless you give a full path.
-  You can also pass full paths anywhere; bare filenames are resolved
-  against the folders above.
+WHERE IT LOOKS (bare filenames -- just the name, no folders)
+  A bare filename is looked up in this order, first hit wins:
+    1. the folder you're in right now
+    2. next to the spec file (timeline mode)
+    3. the usual folder for that kind of file:
+       clips -> /home/phishy/tng-vialle/
+       images -> /home/phishy/comp-inputs/
+    4. the other folder (so a clip sitting in comp-inputs, or an
+       image sitting in tng-vialle, still works)
+  So you can keep your files wherever you like -- next to the spec,
+  in the usual folders, or pass a full path. Output goes to
+  /home/phishy/tng-vialle/ unless you give a full path.
+  Override the usual folders with --clips-dir / --images-dir.
+
+IMAGES AND VIDEOS ARE INTERCHANGEABLE
+  It doesn't care if a file is a still image or a video:
+    - an image in a video slot (single/double/double-h/quad, or a
+      triple's side) just holds still for the whole chunk
+    - a video in an image slot (a triple/corners center, or
+      --centers) has one frame pulled out of it (2s in) and that
+      frame is the still
+  So you can drop a photo into a quad, or use a clip as a center.
 
 LAYOUTS (timeline spec, one chunk per line)
   single <clip>                  one clip, full screen
@@ -129,11 +145,29 @@ def _setup_ffmpeg():
 FFMPEG, FFPROBE = _setup_ffmpeg()
 
 
-def resolve(name, folder):
-    """Bare filename -> folder/filename; full/relative path left alone."""
-    if os.path.sep in name or os.path.isfile(name):
+def resolve(name, folder, spec_dir=None, other_folder=None):
+    """Find a bare filename. Checks in order:
+    1. the name as given (full/relative path, or a file in the cwd)
+    2. next to the spec file (spec mode)
+    3. the usual folder for this kind of file (clips or images)
+    4. the other folder (so a clip in comp-inputs, or an image in
+       tng-vialle, still works)
+    Returns the first path that exists. If none exists, returns the
+    usual-folder path so the error message shows where it looked."""
+    if os.path.sep in name:
         return name
-    return os.path.join(folder, name)
+    if os.path.isfile(name):
+        return name
+    candidates = []
+    if spec_dir:
+        candidates.append(os.path.join(spec_dir, name))
+    candidates.append(os.path.join(folder, name))
+    if other_folder:
+        candidates.append(os.path.join(other_folder, name))
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return candidates[1] if len(candidates) > 1 else candidates[0]
 
 
 def ffprobe(path, entries):
@@ -188,6 +222,23 @@ class Clip:
         self.path = path
         self.name = os.path.basename(path)
         self.transpose = any(s in self.name for s in transpose)
+        if os.path.splitext(path)[1].lower() in IMAGE_EXTS:
+            # A still image in a video slot: it fills the whole chunk
+            # as a frozen frame. No audio, no stepping through it.
+            self.is_image = True
+            dims = ffprobe(path, "stream=width,height")
+            self.w = self.h = 0
+            if dims:
+                parts = dims.split(",")
+                try:
+                    self.w, self.h = int(parts[0]), int(parts[1])
+                except (ValueError, IndexError):
+                    pass
+            self.dur = float("inf")
+            self.has_audio = False
+            self.cursor = 0.0
+            return
+        self.is_image = False
         info = probe_video(path)
         if info is None:
             raise ValueError(f"unreadable: {path}")
@@ -195,7 +246,10 @@ class Clip:
         self.cursor = 0.0
 
     def next_start(self, chunk):
-        """Step the window through the clip; wrap when near the end."""
+        """Step the window through the clip; wrap when near the end.
+        A still image has no window to step."""
+        if self.is_image:
+            return 0.0
         if self.dur <= chunk:
             return 0.0
         start = self.cursor
@@ -206,7 +260,11 @@ class Clip:
         return start
 
     def input_args(self, start, chunk):
-        """-ss/-t input args; loop the clip if it's shorter than the chunk."""
+        """-ss/-t input args; loop the clip if it's shorter than the chunk.
+        A still image is looped for the whole chunk."""
+        if self.is_image:
+            return ["-loop", "1", "-framerate", "30",
+                    "-t", str(chunk), "-i", self.path]
         args = []
         if self.dur < chunk:
             args += ["-stream_loop", "-1"]
@@ -359,9 +417,15 @@ def parse_spec(path, transpose, chunk):
                       f"{n_clips} clip(s) and {n_imgs} image(s), "
                       f"got {len(args)}: {line}", file=sys.stderr)
                 sys.exit(1)
-            clip_paths = [resolve(a, CLIPS_DIR)
+            clip_paths = [resolve(a, CLIPS_DIR,
+                                  spec_dir=os.path.dirname(
+                                      os.path.abspath(path)),
+                                  other_folder=IMAGES_DIR)
                           for a in args[:n_clips]]
-            img_paths = [resolve(a, IMAGES_DIR)
+            img_paths = [resolve(a, IMAGES_DIR,
+                                 spec_dir=os.path.dirname(
+                                     os.path.abspath(path)),
+                                 other_folder=CLIPS_DIR)
                          for a in args[n_clips:]]
             clips = []
             for p in clip_paths:
@@ -374,9 +438,13 @@ def parse_spec(path, transpose, chunk):
             center = None
             if img_paths:
                 center = img_paths[0]
-                if not (os.path.isfile(center) and is_image(center)):
-                    print(f"ERROR spec line {lineno}: not an image: "
-                          f"{center}", file=sys.stderr)
+                # A center can be a still image, or a video (one frame
+                # is pulled out of it in build_timeline).
+                if not (os.path.isfile(center)
+                        and (is_image(center)
+                             or probe_video(center) is not None)):
+                    print(f"ERROR spec line {lineno}: not an image or "
+                          f"video: {center}", file=sys.stderr)
                     sys.exit(1)
             for _ in range(repeat):
                 units.append({"layout": layout, "clips": clips,
@@ -388,8 +456,35 @@ def parse_spec(path, transpose, chunk):
     return units
 
 
+def extract_frame(video_path, out_path, t=2.0):
+    """Grab one still frame out of a video (for use as a center image)."""
+    run([FFMPEG, "-y", "-v", "error", "-ss", str(t), "-i", video_path,
+         "-frames:v", "1", "-q:v", "3", out_path],
+        f"frame <- {os.path.basename(video_path)}")
+
+
 def build_timeline(out_abs, workdir, units, args):
     os.makedirs(workdir, exist_ok=True)
+    # A video in a center slot: pull one frame out of it and use that
+    # as the still. One frame per source video, reused by every chunk
+    # that names it. The frame file keeps the source's stem so that
+    # --rotate SUBSTR still matches the original filename.
+    frame_cache = {}
+    for u in units:
+        c = u.get("center")
+        if c and not is_image(c):
+            if c not in frame_cache:
+                stem = os.path.splitext(os.path.basename(c))[0]
+                frame = os.path.join(workdir, f"frame_{stem}.jpg")
+                # Frame from a couple of seconds in; fall back to 0
+                # if the clip is very short.
+                info = probe_video(c)
+                t = 2.0
+                if info and info[0] < 3.0:
+                    t = 0.0
+                extract_frame(c, frame, t)
+                frame_cache[c] = frame
+            u["center"] = frame_cache[c]
     total = 0.0
     for n, u in enumerate(units, 1):
         rotate = False
@@ -416,8 +511,8 @@ def build_timeline(out_abs, workdir, units, args):
 def cmd_gif(args):
     """Convert a GIF into a chunk-length mp4 with audio from another clip."""
     chunk = args.chunk
-    gif = resolve(args.gif, IMAGES_DIR)
-    audio_src = resolve(args.audio, CLIPS_DIR)
+    gif = resolve(args.gif, IMAGES_DIR, other_folder=CLIPS_DIR)
+    audio_src = resolve(args.audio, CLIPS_DIR, other_folder=IMAGES_DIR)
     out = args.out if os.path.sep in args.out else os.path.join(CLIPS_DIR, args.out)
     if not os.path.isfile(gif):
         print(f"ERROR: no such GIF: {gif}", file=sys.stderr)
@@ -444,26 +539,32 @@ def cmd_build(args):
     """Synced-climax shortcut: doubles buildup, then one triple per
     climax clip with alternating center stills."""
     chunk = args.chunk
-    left = Clip(resolve(args.left, CLIPS_DIR), args.transpose)
-    right = Clip(resolve(args.right, CLIPS_DIR), args.transpose)
+    left = Clip(resolve(args.left, CLIPS_DIR, other_folder=IMAGES_DIR),
+                args.transpose)
+    right = Clip(resolve(args.right, CLIPS_DIR, other_folder=IMAGES_DIR),
+                 args.transpose)
     print(f"left: {left.name} ({left.dur:.1f}s)")
     print(f"right: {right.name} ({right.dur:.1f}s)")
     climax = []
     for p in args.climax:
-        c = Clip(resolve(p, CLIPS_DIR), args.transpose)
+        c = Clip(resolve(p, CLIPS_DIR, other_folder=IMAGES_DIR),
+                 args.transpose)
         climax.append(c)
         print(f"climax: {c.name} ({c.dur:.1f}s)")
     centers = []
     for c in args.centers:
-        p = resolve(c, IMAGES_DIR)
-        if os.path.isfile(p) and is_image(p):
+        p = resolve(c, IMAGES_DIR, other_folder=CLIPS_DIR)
+        # A center can be a still image, or a video (one frame is
+        # pulled out of it in build_timeline).
+        if os.path.isfile(p) and (is_image(p)
+                                  or probe_video(p) is not None):
             centers.append(p)
         else:
-            warn(f"--centers skipping non-image: {c}")
+            warn(f"--centers skipping unreadable: {c}")
     if not centers:
         print("ERROR: need at least one center still", file=sys.stderr)
         sys.exit(1)
-    print(f"centers: {len(centers)} still images, alternating per triple")
+    print(f"centers: {len(centers)} center(s), alternating per triple")
     print(f"note: {len(climax)} triple chunk(s), so "
           f"{min(len(centers), len(climax))} of {len(centers)} "
           f"center image(s) will be used -- add more climax clips "
@@ -512,6 +613,12 @@ def main():
                          "optional xN at the end repeats the chunk N times")
     ap.add_argument("--chunk", type=float, default=DEFAULT_CHUNK,
                     help="seconds per chunk (default 15)")
+    ap.add_argument("--clips-dir", metavar="DIR", default=None,
+                    help="folder bare clip filenames are looked up in "
+                         "(default: /home/phishy/tng-vialle)")
+    ap.add_argument("--images-dir", metavar="DIR", default=None,
+                    help="folder bare image filenames are looked up in "
+                         "(default: /home/phishy/comp-inputs)")
     ap.add_argument("--left", metavar="PATH",
                     help="synced climax: buildup clip, left panel")
     ap.add_argument("--right", metavar="PATH",
@@ -520,8 +627,8 @@ def main():
                     help="synced climax: one or more climax clips, "
                          "one per triple chunk")
     ap.add_argument("--centers", nargs="+", metavar="PATH",
-                    help="synced climax: still images for triple "
-                         "centers, alternating")
+                    help="synced climax: images (or videos -- one frame "
+                         "is pulled out) for triple centers, alternating")
     ap.add_argument("--doubles", type=int, default=6,
                     help="synced climax: buildup chunks (default 6 = 90s)")
     ap.add_argument("--output", metavar="PATH",
@@ -549,6 +656,12 @@ def main():
                             help="seconds of output (default 15)")
 
     args = ap.parse_args()
+    # Let --clips-dir / --images-dir override the usual folders.
+    global CLIPS_DIR, IMAGES_DIR
+    if getattr(args, "clips_dir", None):
+        CLIPS_DIR = args.clips_dir
+    if getattr(args, "images_dir", None):
+        IMAGES_DIR = args.images_dir
     if args.mode == "gif":
         cmd_gif(args)
         return
