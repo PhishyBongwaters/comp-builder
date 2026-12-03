@@ -482,10 +482,20 @@ def parse_spec(path, transpose, chunk):
 
 
 def extract_frame(video_path, out_path, t=2.0):
-    """Grab one still frame out of a video (for use as a center image)."""
+    """Grab one still frame out of a video (for use as a center image).
+    Forces yuvj420p: a GIF (or other odd source) can hand the mjpeg
+    encoder a non-full-range format it rejects. Fails loudly if the
+    frame file doesn't appear -- a seek past the end of a short
+    clip writes nothing but still exits 0, which used to surface
+    later as a missing-file error in the chunk build."""
     run([FFMPEG, "-y", "-v", "error", "-ss", str(t), "-i", video_path,
-         "-frames:v", "1", "-q:v", "3", out_path],
+         "-frames:v", "1", "-pix_fmt", "yuvj420p", "-q:v", "3", out_path],
         f"frame <- {os.path.basename(video_path)}")
+    if not os.path.exists(out_path):
+        print(f"ERROR: no frame written from {video_path} at {t}s "
+              f"(clip may be shorter than the seek)",
+              file=sys.stderr)
+        sys.exit(1)
 
 
 def render_image_clip(image_path, out_path, chunk):
@@ -493,9 +503,22 @@ def render_image_clip(image_path, out_path, chunk):
     own. Done in isolation -- feeding a looped image straight into a
     multi-input filter graph stalls on timestamp sync (the loop
     resets timestamps and hstack/vstack wait forever). A rendered
-    mp4 is a normal video, so the graph stays happy."""
-    run([FFMPEG, "-y", "-v", "error",
-         "-stream_loop", "-1", "-t", str(chunk), "-i", image_path,
+    mp4 is a normal video, so the graph stays happy. The scale
+    forces even dimensions: libx264/yuv420p rejects odd widths
+    (a 257x283 GIF dies with 'width not divisible by 2'). Split by
+    type: a JPG/PNG still uses -loop 1 (the image2 demuxer loop);
+    -stream_loop on a single still stalls forever (a 425x715 JPG
+    burned 7+ min of CPU and wrote 48 bytes). A GIF uses
+    -stream_loop, because the gif demuxer rejects -loop 1 and
+    -framerate outright."""
+    is_gif = os.path.splitext(image_path)[1].lower() == ".gif"
+    if is_gif:
+        pre = ["-stream_loop", "-1", "-t", str(chunk), "-i", image_path]
+    else:
+        pre = ["-loop", "1", "-framerate", "30", "-t", str(chunk),
+               "-i", image_path]
+    run([FFMPEG, "-y", "-v", "error"] + pre +
+        ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
          "-c:v", "libx264", "-crf", "20", "-preset", "medium",
          "-pix_fmt", "yuv420p", "-r", "30", "-an", out_path],
         f"img -> {os.path.basename(out_path)}")
@@ -516,11 +539,18 @@ def build_timeline(out_abs, workdir, units, args):
         # load lands ~7s in, so grab that frame) and use it as the
         # still. A GIF fed straight into the filter graph as a center
         # stalls the same way a looped image does as a clip.
+        # Clamp the seek: a short GIF (0.9s) has no frame at 7s,
+        # so ffmpeg writes nothing but still exits 0, and the
+        # chunk build then dies on the missing frame file.
         if os.path.splitext(c)[1].lower() == ".gif":
             if c not in frame_cache:
                 stem = os.path.splitext(os.path.basename(c))[0]
                 frame = os.path.join(workdir, f"frame_{stem}.jpg")
-                extract_frame(c, frame, 7.0)
+                info = probe_video(c)
+                t = 7.0
+                if info and info[0] > 0:
+                    t = min(7.0, max(0.0, info[0] - 0.1))
+                extract_frame(c, frame, t)
                 frame_cache[c] = frame
             u["center"] = frame_cache[c]
         elif not is_image(c):
@@ -649,7 +679,16 @@ def cmd_random(args):
                 sys.exit(1)
         center = None
         if n_imgs:
-            center = random.choice(images)
+            # Never use the same file as both a clip and the center
+            # in one chunk -- that's how you get all five panels
+            # showing the same girl (the clips pool and the images
+            # pool overlap, so an independent pick can land on the
+            # same file twice). If every image is already a clip in
+            # this chunk, fall back to the full pool.
+            used = {os.path.basename(c.path) for c in clips}
+            pool = [p for p in images
+                    if os.path.basename(p) not in used]
+            center = random.choice(pool if pool else images)
         units.append({"layout": layout, "clips": clips,
                       "center": center, "dur": chunk, "line": n})
         names = [os.path.basename(c.path) for c in clips]
