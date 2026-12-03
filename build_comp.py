@@ -9,7 +9,7 @@ THE IDEA: 15-SECOND CHUNKS
   of each layout you want. A 15s chunk lines up with the 15s GIF loops
   and keeps every layout on the same grid, so cuts land cleanly.
 
-TWO WAYS TO BUILD
+THREE WAYS TO BUILD
   1. Synced climax (the original): a 2-panel buildup, then it switches
      to 3-panel at the climax, flashing a still in the center as each
      side cums. Use --left/--right/--climax/--centers.
@@ -17,6 +17,9 @@ TWO WAYS TO BUILD
      a text file, one layout per line, with an optional repeat count.
      No buildup, no climax required -- arrange them however you like.
      Use --spec.
+  3. Random: point it at folders and it picks random layouts and
+     random files for as many chunks as you ask for.
+     Use: build_comp.py random --chunks 8
 
 WHERE IT LOOKS (bare filenames -- just the name, no folders)
   A bare filename is looked up in this order, first hit wins:
@@ -50,6 +53,15 @@ LAYOUTS (timeline spec, one chunk per line)
   corners <video> <img>          full video, same still in all 4 corners
   Add xN at the end of a line to repeat that chunk N times.
   Lines starting with # are comments. Blank lines are ignored.
+
+RANDOM (point at folders, it picks everything)
+  python3 build_comp.py random --chunks 8
+  That builds 8 random chunks (120s) out of the usual folders:
+  clips from /home/phishy/tng-vialle/, stills from
+  /home/phishy/comp-inputs/. Point at other folders with
+  --clips-dir / --images-dir. Use --seed N to get the same random
+  comp again. The script prints the layout it picked for each chunk,
+  so you can copy that into a spec file if you want to re-run it.
 
 EXAMPLE SPEC FILE (timeline.txt)
   # 3 chunks of doubles (45s), a quad, then triples with a pic each
@@ -103,6 +115,7 @@ TIPS
 """
 import argparse
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -116,6 +129,12 @@ IMAGES_DIR = "/home/phishy/comp-inputs"
 JF_FFMPEG_DIR = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+# Personal photos of a real identifiable person -- never go into a
+# comp, including a random one. (Rob added these to comp-inputs
+# 2026-12-03; they stay on disk, but the randomizer skips them.)
+EXCLUDED_NAMES = {"AB_IMG_2345.jpg", "FB_IMG_1539136100654.jpg",
+                  "FG_IMG_45345345.png"}
 
 # layout -> (number of clip args, number of image args)
 LAYOUTS = {
@@ -261,9 +280,12 @@ class Clip:
 
     def input_args(self, start, chunk):
         """-ss/-t input args; loop the clip if it's shorter than the chunk.
-        A still image is looped for the whole chunk."""
+        A still image is looped for the whole chunk. (-stream_loop,
+        not -loop, and no -framerate: both are image2-demuxer-only,
+        and a GIF uses the gif demuxer, which rejects them. The
+        filter chain's fps=30 sets the rate instead.)"""
         if self.is_image:
-            return ["-loop", "1", "-framerate", "30",
+            return ["-stream_loop", "-1",
                     "-t", str(chunk), "-i", self.path]
         args = []
         if self.dur < chunk:
@@ -463,6 +485,19 @@ def extract_frame(video_path, out_path, t=2.0):
         f"frame <- {os.path.basename(video_path)}")
 
 
+def render_image_clip(image_path, out_path, chunk):
+    """Render a still image (or GIF) into a chunk-length mp4 on its
+    own. Done in isolation -- feeding a looped image straight into a
+    multi-input filter graph stalls on timestamp sync (the loop
+    resets timestamps and hstack/vstack wait forever). A rendered
+    mp4 is a normal video, so the graph stays happy."""
+    run([FFMPEG, "-y", "-v", "error",
+         "-stream_loop", "-1", "-t", str(chunk), "-i", image_path,
+         "-c:v", "libx264", "-crf", "20", "-preset", "medium",
+         "-pix_fmt", "yuv420p", "-r", "30", "-an", out_path],
+        f"img -> {os.path.basename(out_path)}")
+
+
 def build_timeline(out_abs, workdir, units, args):
     os.makedirs(workdir, exist_ok=True)
     # A video in a center slot: pull one frame out of it and use that
@@ -472,7 +507,20 @@ def build_timeline(out_abs, workdir, units, args):
     frame_cache = {}
     for u in units:
         c = u.get("center")
-        if c and not is_image(c):
+        if not c:
+            continue
+        # A GIF center: pull one frame out of it (a 15s GIF loop's
+        # load lands ~7s in, so grab that frame) and use it as the
+        # still. A GIF fed straight into the filter graph as a center
+        # stalls the same way a looped image does as a clip.
+        if os.path.splitext(c)[1].lower() == ".gif":
+            if c not in frame_cache:
+                stem = os.path.splitext(os.path.basename(c))[0]
+                frame = os.path.join(workdir, f"frame_{stem}.jpg")
+                extract_frame(c, frame, 7.0)
+                frame_cache[c] = frame
+            u["center"] = frame_cache[c]
+        elif not is_image(c):
             if c not in frame_cache:
                 stem = os.path.splitext(os.path.basename(c))[0]
                 frame = os.path.join(workdir, f"frame_{stem}.jpg")
@@ -485,6 +533,26 @@ def build_timeline(out_abs, workdir, units, args):
                 extract_frame(c, frame, t)
                 frame_cache[c] = frame
             u["center"] = frame_cache[c]
+    # An image in a video slot: pre-render it to a chunk-length mp4
+    # first (see render_image_clip -- a looped image fed straight
+    # into the filter graph stalls). One render per image per chunk
+    # length, reused by every chunk that names it.
+    img_cache = {}
+    for u in units:
+        for i, c in enumerate(u["clips"]):
+            if c.is_image:
+                key = (c.path, u["dur"])
+                if key not in img_cache:
+                    stem = os.path.splitext(c.name)[0]
+                    rendered = os.path.join(
+                        workdir, f"img_{stem}_{int(u['dur'])}s.mp4")
+                    render_image_clip(c.path, rendered, u["dur"])
+                    img_cache[key] = rendered
+                new_clip = Clip(img_cache[key], [])
+                # Keep the original's rotation flag (the rendered
+                # filename doesn't carry the --transpose substring).
+                new_clip.transpose = c.transpose
+                u["clips"][i] = new_clip
     total = 0.0
     for n, u in enumerate(units, 1):
         rotate = False
@@ -506,6 +574,94 @@ def build_timeline(out_abs, workdir, units, args):
         shutil.rmtree(workdir, ignore_errors=True)
         print("segments cleaned up")
     print("Now scan Jellyfin (or wait for the monitor) and it will show up.")
+
+
+def list_files(folder, exts):
+    """All files in a folder with one of these extensions, sorted.
+    Personal photos (EXCLUDED_NAMES) are skipped."""
+    out = []
+    if not os.path.isdir(folder):
+        return out
+    for name in sorted(os.listdir(folder)):
+        if name in EXCLUDED_NAMES:
+            continue
+        if os.path.splitext(name)[1].lower() in exts:
+            out.append(os.path.join(folder, name))
+    return out
+
+
+def pick(pool, n):
+    """Pick n different files when the pool is big enough; with
+    replacement when it isn't."""
+    if len(pool) >= n:
+        return random.sample(pool, n)
+    return random.choices(pool, k=n)
+
+
+def cmd_random(args):
+    """Point at folders, build a random comp of N chunks."""
+    clips_dir = args.clips_dir or CLIPS_DIR
+    images_dir = args.images_dir or IMAGES_DIR
+    if args.seed is not None:
+        random.seed(args.seed)
+    videos = list_files(clips_dir, VIDEO_EXTS)
+    # A still image in the clips folder is still usable as a video
+    # slot (it holds still for the chunk), so include it too.
+    videos += list_files(clips_dir, IMAGE_EXTS)
+    images = list_files(images_dir, IMAGE_EXTS)
+    # A video in the images folder can be a center (one frame is
+    # pulled out of it), so include it too.
+    images += list_files(images_dir, VIDEO_EXTS)
+    if not videos:
+        print(f"ERROR: no video or image files in {clips_dir}",
+              file=sys.stderr)
+        sys.exit(1)
+    # Layouts and how often they show up. Triple/corners need an
+    # image for the center, so they drop out if there are no images.
+    weights = {"single": 1, "double": 3, "double-h": 1,
+               "triple": 3, "quad": 2, "corners": 1}
+    layouts = []
+    for layout, w in weights.items():
+        n_clips, n_imgs = LAYOUTS[layout]
+        if n_imgs and not images:
+            continue
+        if n_clips > len(videos) and len(videos) < 1:
+            continue
+        layouts += [layout] * w
+    chunk = args.chunk
+    units = []
+    print(f"random: {len(videos)} video(s) from {clips_dir}, "
+          f"{len(images)} image(s) from {images_dir}, "
+          f"{args.chunks} chunks x {chunk:g}s", flush=True)
+    for n in range(1, args.chunks + 1):
+        layout = random.choice(layouts)
+        n_clips, n_imgs = LAYOUTS[layout]
+        clip_paths = pick(videos, n_clips)
+        clips = []
+        for p in clip_paths:
+            try:
+                clips.append(Clip(p, args.transpose))
+            except ValueError as e:
+                print(f"ERROR random chunk {n}: {e}", file=sys.stderr)
+                sys.exit(1)
+        center = None
+        if n_imgs:
+            center = random.choice(images)
+        units.append({"layout": layout, "clips": clips,
+                      "center": center, "dur": chunk, "line": n})
+        names = [os.path.basename(c.path) for c in clips]
+        if center:
+            names.append(os.path.basename(center))
+        print(f"  chunk {n:02d} {layout}: {' | '.join(names)}",
+              flush=True)
+    out_name = args.output
+    if not out_name:
+        out_name = ("random-" + datetime.now().strftime("%Y%m%d-%H%M")
+                    + ".mp4")
+    out_abs = (os.path.abspath(out_name) if os.path.sep in out_name
+               else os.path.join(clips_dir, out_name))
+    workdir = os.path.splitext(out_abs)[0] + "_segments"
+    build_timeline(out_abs, workdir, units, args)
 
 
 def cmd_gif(args):
@@ -606,6 +762,8 @@ def main():
                     "for the GIF converter.")
     sub = ap.add_subparsers(dest="mode")
     sub.add_parser("gif", help="convert a GIF into a chunk-length clip")
+    sub.add_parser("random",
+                   help="build a random comp from folders of clips/images")
     ap.set_defaults(mode="build")
     ap.add_argument("--spec", metavar="FILE",
                     help="timeline spec file: one chunk per line "
@@ -655,6 +813,33 @@ def main():
         gif_ap.add_argument("--chunk", type=float, default=DEFAULT_CHUNK,
                             help="seconds of output (default 15)")
 
+    rand_ap = sub.choices.get("random")
+    if rand_ap is not None:
+        rand_ap.add_argument("--chunks", type=int, default=8,
+                             help="how many chunks to build (default 8)")
+        rand_ap.add_argument("--chunk", type=float, default=DEFAULT_CHUNK,
+                             help="seconds per chunk (default 15)")
+        rand_ap.add_argument("--clips-dir", metavar="DIR", default=None,
+                             help="folder of clips (default: tng-vialle)")
+        rand_ap.add_argument("--images-dir", metavar="DIR", default=None,
+                             help="folder of stills (default: comp-inputs)")
+        rand_ap.add_argument("--output", metavar="PATH",
+                             help="output file (default: random-<date>.mp4)")
+        rand_ap.add_argument("--seed", type=int, default=None,
+                             help="random seed -- same seed, same comp")
+        rand_ap.add_argument("--transpose", action="append", metavar="SUBSTR",
+                             default=[],
+                             help="video sources whose filename contains "
+                                  "SUBSTR are rotated; repeatable")
+        rand_ap.add_argument("--rotate", action="append", metavar="SUBSTR",
+                             default=[],
+                             help="center images whose filename contains "
+                                  "SUBSTR are rotated 90 deg clockwise "
+                                  "first; repeatable")
+        rand_ap.add_argument("--keep-segments", action="store_true",
+                             help="don't delete the <output>_segments "
+                                  "workdir")
+
     args = ap.parse_args()
     # Let --clips-dir / --images-dir override the usual folders.
     global CLIPS_DIR, IMAGES_DIR
@@ -664,6 +849,9 @@ def main():
         IMAGES_DIR = args.images_dir
     if args.mode == "gif":
         cmd_gif(args)
+        return
+    if args.mode == "random":
+        cmd_random(args)
         return
     if args.spec:
         units = parse_spec(args.spec, args.transpose, args.chunk)

@@ -46,7 +46,31 @@ It doesn't care if a file is a still image or a video:
 
 So you can drop a photo into a quad, or use a clip as a center.
 
-## Two ways to build
+## Random (point at folders, it picks everything)
+
+```bash
+python3 build_comp.py random --chunks 8
+```
+
+Builds 8 random chunks (120s) out of the usual folders: clips from
+`/home/phishy/tng-vialle/`, stills from `/home/phishy/comp-inputs/`.
+Point at other folders with `--clips-dir` / `--images-dir` — for
+example `--clips-dir /home/phishy/random-inputs/` to spin a comp out
+of the curated short-clip pool. `--seed N` gives you the same random
+comp again. The script prints the layout and files it picked for
+each chunk, so you can copy that into a spec file if you want to
+re-run it.
+
+| Option | What it does | Default |
+|---|---|---|
+| `--chunks N` | How many chunks to build | 8 (= 120s) |
+| `--chunk SECONDS` | Seconds per chunk | 15 |
+| `--clips-dir DIR` | Folder of clips | tng-vialle |
+| `--images-dir DIR` | Folder of stills | comp-inputs |
+| `--output PATH` | Output filename | `random-<date>.mp4` |
+| `--seed N` | Random seed — same seed, same comp | — |
+
+## Three ways to build
 
 ### 1. Timeline spec (the flexible one)
 
