@@ -1,0 +1,165 @@
+# build_comp.py — build your own comps
+
+Builds porn comps out of fixed 15-second chunks. No usage spent on Data
+— you run it yourself on Debian.
+
+## The idea: 15-second chunks
+
+Everything is built out of fixed 15-second chunks (change it with
+`--chunk`). You never type a duration — you just say how many chunks
+of each layout you want. A 15s chunk lines up with the 15s GIF loops
+and keeps every layout on the same grid, so cuts land cleanly.
+
+## The file
+
+- Script: `/home/phishy/build_comp.py`
+- Run it from anywhere on Debian; it finds ffmpeg itself (Jellyfin's copy).
+
+## Folders it uses
+
+| What | Folder | How it finds it |
+|---|---|---|
+| Video clips | `/home/phishy/tng-vialle/` | Just give the filename |
+| Center images | `/home/phishy/comp-inputs/` | Just give the filename |
+| Output | `/home/phishy/tng-vialle/` | Unless you give a full path |
+
+You can pass full paths anywhere instead of bare filenames.
+
+## Two ways to build
+
+### 1. Timeline spec (the flexible one)
+
+You list the chunks in order in a text file, one layout per line, with
+an optional repeat count. No buildup, no climax required — arrange
+them however you like.
+
+```bash
+python3 build_comp.py --spec timeline.txt --output my-comp.mp4
+```
+
+Layouts, one chunk per line:
+
+| Layout | Line | What it looks like |
+|---|---|---|
+| `single` | `single <clip>` | One clip, full screen |
+| `double` | `double <left> <right>` | Two clips side by side |
+| `double-h` | `double-h <top> <bottom>` | Two clips stacked top/bottom |
+| `triple` | `triple <side> <center-img>` | Video mirrored left+right, still in the middle |
+| `quad` | `quad <tl> <tr> <bl> <br>` | Four clips, two rows of two |
+| `corners` | `corners <video> <img>` | Full video, same still in all 4 corners |
+
+Add `xN` at the end of a line to repeat that chunk N times. Lines
+starting with `#` are comments. Blank lines are ignored.
+
+Example spec file (`timeline.txt`):
+
+```
+# 3 chunks of doubles (45s), a quad, then triples with a pic each
+double sports-bra-titfuck-cumshot.mp4 titfuck-cumshots-perfect.mp4 x3
+quad cum2-gianna-cum-tits.mp4 cum2-nickey-cum-tits.mp4 cum2-huge-cumshot.mp4 cum2-pb-cumshots.mp4
+triple sports-bra-cumshot-gif.mp4 comp-butterfly-load.jpg
+triple cum2-nickey-cum-tits.mp4 comp-tablet-load.jpg
+triple cum2-huge-cumshot.mp4 comp-butterfly-load.jpg
+single titfuck-cumshots-perfect.mp4
+```
+
+That spec is 3+1+1+1+1+1 = 8 chunks x 15s = 120s total.
+
+### 2. Synced climax (the shortcut)
+
+A 2-panel buildup, then it switches to 3-panel at the climax, flashing
+a still in the center as each side cums.
+
+```bash
+python3 build_comp.py \
+  --left sports-bra-titfuck-cumshot.mp4 \
+  --right titfuck-cumshots-perfect.mp4 \
+  --climax sports-bra-cumshot-gif.mp4 cum2-nickey-cum-tits.mp4 cum2-huge-cumshot.mp4 \
+  --centers comp-butterfly-load.jpg comp-tablet-load.jpg \
+  --output my-comp.mp4
+```
+
+Default: 6 buildup chunks (90s) + one triple per climax clip.
+Use `--doubles N` to change the buildup length in chunks.
+
+**Why only some of your pictures get used:** the number of center
+images used equals the number of climax clips (one per triple chunk).
+If you give 4 pictures but only 2 climax clips, only 2 pictures show
+up. To use them all, add more climax clips — or use a timeline spec,
+where every `triple` line names its own picture.
+
+## Options
+
+| Option | What it does | Default |
+|---|---|---|
+| `--spec FILE` | Timeline spec file (see above) | — |
+| `--chunk SECONDS` | Seconds per chunk | 15 |
+| `--left PATH` | Synced climax: buildup clip, left panel | required (no --spec) |
+| `--right PATH` | Synced climax: buildup clip, right panel | required (no --spec) |
+| `--climax PATH ...` | Synced climax: one or more climax clips, one per triple chunk | required (no --spec) |
+| `--centers PATH ...` | Synced climax: still images for triple centers, alternating | required (no --spec) |
+| `--doubles N` | Synced climax: buildup chunks | 6 (= 90s) |
+| `--output PATH` | Output filename | `synced-climax-<date>.mp4` |
+| `--rotate SUBSTR` | Center images whose filename contains SUBSTR get rotated 90° clockwise first; repeatable | — |
+| `--transpose SUBSTR` | Video clips whose filename contains SUBSTR get rotated; repeatable | — |
+| `--keep-segments` | Don't delete the `<output>_segments` workdir after a good build | deletes it |
+
+## Using a GIF as a climax clip
+
+A GIF has no audio, so convert it first. This makes a chunk-length mp4
+out of the GIF (it loops) with audio taken from another clip:
+
+```bash
+python3 build_comp.py gif --gif my-loop.gif --audio some-clip.mp4 --out my-gif-clip.mp4
+```
+
+Then use that mp4 as a `--climax` clip or in a `triple`/`quad` line.
+A 15s GIF loop's load lands ~7s in, so put it first to hit a switch.
+
+## How to pick clips
+
+- **Buildup (`--left` / `--right`):** pick clips that DON'T cum in the
+  first 90 seconds, or the sync is spoiled. The synced-climax windows
+  run 0, 15, 30 ... seconds in order.
+- **Climax (`--climax`):** each clip starts at 0 seconds, so its load
+  lands a few seconds into its chunk. Short money-shot clips (7–10s)
+  work best; if one is shorter than the chunk it loops to fill it.
+- **Centers (`--centers` / triple and corners images):** still images,
+  upright portrait works best. If one is sideways, pass
+  `--rotate <part-of-its-name>` and it gets turned upright first.
+  The script crops each still to the panel shape, so nothing squishes.
+
+## After the build
+
+- The script prints `BUILD DONE` with the file and its size, then
+  deletes the segments workdir so Jellyfin doesn't index it as junk.
+- Jellyfin usually picks the new file up on its own (realtime monitor).
+  If it doesn't show up after a minute, trigger a library scan.
+- If new files NEVER show up (it happened 2026-12-03 — nothing
+  indexed after 12:55 even though scans ran), restart Jellyfin and
+  scan again:
+
+```bash
+systemctl --user restart jellyfin
+```
+
+## If a build fails
+
+- `FAIL chunk ...` with an ffmpeg error: the clip it was reading is
+  probably unreadable or the wrong format. Check it with ffprobe.
+- `ERROR: need at least one center still`: one of the `--centers`
+  files wasn't found or wasn't an image. Check the filename and that
+  it's in `/home/phishy/comp-inputs/`.
+- `WARNING: --centers skipping non-image: ...`: that file was skipped
+  and the build used the rest. If all of them get skipped, the build
+  stops with the error above.
+- `ERROR spec line N: ...`: the spec file has a bad line — wrong
+  layout name, or the wrong number of clips/images for that layout.
+  The error tells you the line number.
+- `unreadable: ...`: a clip file couldn't be probed. Make sure it's a
+  real video file in `/home/phishy/tng-vialle/`.
+
+## What stays out of the centers
+
+Personal photos of a real identifiable person never go into a comp
+as a center image. Use performer stills / porn images only.
