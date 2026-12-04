@@ -19,6 +19,12 @@ or SSHing in.
   pool, and remove files you don't want anymore. Only video/still
   files are accepted; the three personal photos are never used by
   the randomizer.
+- **Featured (optional)** — pick one pool file (or upload one) and
+  it is guaranteed to show up in that build, in one chunk — a
+  favored weight for that build only, not a permanent pin. Picking
+  from the pool shows a preview first (a still for images, a frame
+  for videos). A video shows up as a clip, a still as a center (or
+  a clip if the layout has no center slot).
 
 ## Run it
 

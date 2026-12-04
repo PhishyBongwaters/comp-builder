@@ -112,11 +112,48 @@ def restart_jellyfin():
     time.sleep(25)
 
 
-def run_build(job_id, chunks):
+def preview_thumb(name):
+    """Return (bytes, mime) for a pool file preview. Images are served
+    as-is; videos get a JPEG frame pulled at 2s via Jellyfin ffmpeg."""
+    safe = safe_pool_name(name)
+    if not safe:
+        return None, None
+    path = os.path.join(POOL, safe)
+    if not os.path.isfile(path):
+        return None, None
+    ext = os.path.splitext(safe)[1].lower()
+    if ext in (".jpg", ".jpeg", ".png", ".webp"):
+        mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".png": "image/png", ".webp": "image/webp"}.get(ext)
+        with open(path, "rb") as f:
+            return f.read(), mime
+    if ext == ".gif":
+        # Serve the GIF itself; the browser animates it as a preview.
+        with open(path, "rb") as f:
+            return f.read(), "image/gif"
+    # Video: pull a frame at 2s, 320px wide, JPEG.
+    ff = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg/ffmpeg"
+    lib = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg/lib"
+    out = "/tmp/comp_ui_preview.jpg"
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = lib
+    r = subprocess.run(
+        [ff, "-y", "-v", "error", "-ss", "2", "-i", path,
+         "-frames:v", "1", "-vf", "scale=320:-2", out],
+        capture_output=True, timeout=60, env=env)
+    if r.returncode != 0 or not os.path.isfile(out):
+        return None, None
+    with open(out, "rb") as f:
+        return f.read(), "image/jpeg"
+
+
+def run_build(job_id, chunks, featured=None):
     """Build one random comp, then resolve its Jellyfin link."""
     job = jobs[job_id]
     out_name = "random-" + datetime.now().strftime("%Y%m%d-%H%M") + ".mp4"
     cmd = ["bash", "/home/phishy/make_random.sh", str(chunks)]
+    if featured:
+        cmd.append(featured)
     job["log"].append(f"$ {' '.join(cmd)}\n")
     job["output"] = out_name
     try:
@@ -221,6 +258,17 @@ li{margin:6px 0}
 (44 files) and drops it in Jellyfin.</p>
 <label>Chunks <input id="chunks" type="number" value="8" min="1" max="20"></label>
 <span class="small">8 chunks = 120s</span><br><br>
+<label>Featured (optional) — one pool file guaranteed to show up
+in this build, a favored weight, not a pin:</label><br>
+<select id="featured" onchange="showPreview()" style="font-size:15px;
+padding:8px;max-width:100%;background:#222;color:#eee;border:1px solid #555;
+border-radius:6px">
+<option value="">(none — fully random)</option>
+</select>
+<div id="featprev" style="margin-top:8px"></div>
+<span class="small">or upload one to feature:</span>
+<input type="file" id="featfile" accept="video/*,image/*,.gif"
+onchange="uploadFeatured()" style="margin-top:4px"><br><br>
 <button id="go" onclick="start()">Make a random comp</button>
 <div id="result" style="margin-top:16px"></div>
 <div id="log" style="display:none"></div>
@@ -256,6 +304,43 @@ async function loadPool(){
       +'<button class="rm" data-name="'+encodeURIComponent(c.name)+'" '
       +'style="font-size:12px;padding:2px 8px">remove</button></li>';
   }).join('')||'<li class="small">pool is empty</li>';
+  // Rebuild the featured dropdown, keeping the current pick.
+  const sel=document.getElementById('featured');
+  const cur=sel.value;
+  sel.innerHTML='<option value="">(none — fully random)</option>'
+    +list.map(c=>'<option value="'+c.name.replace(/"/g,'&quot;')+'">'
+      +c.name+'</option>').join('');
+  if(list.some(c=>c.name===cur)) sel.value=cur;
+  else { sel.value=''; showPreview(); }
+}
+function showPreview(){
+  const name=document.getElementById('featured').value;
+  const box=document.getElementById('featprev');
+  if(!name){ box.innerHTML=''; return; }
+  box.innerHTML='<img src="/preview?name='+encodeURIComponent(name)+'" '
+    +'style="max-width:320px;max-height:240px;border-radius:8px" '
+    +'alt="preview of '+name+'"><br><span class="small">Featuring: '+name+'</span>';
+}
+async function uploadFeatured(){
+  const inp=document.getElementById('featfile');
+  if(!inp.files.length) return;
+  const f=inp.files[0];
+  const fd=new FormData();
+  fd.append('file',f);
+  const msg=document.getElementById('upmsg');
+  const r=await fetch('/upload',{method:'POST',body:fd});
+  const j=await r.json();
+  if(r.ok && j.saved && j.saved.length){
+    await loadPool();
+    document.getElementById('featured').value=j.saved[0].name;
+    showPreview();
+    msg.innerHTML='<b style="color:#6f6">Uploaded and set as featured: '
+      +j.saved[0].name+'</b>';
+  } else {
+    msg.innerHTML='<b style="color:#f66">Upload failed: '
+      +(j.error||'not a video/still')+'</b>';
+  }
+  inp.value='';
 }
 document.getElementById('pool').addEventListener('click',e=>{
   const b=e.target.closest('button.rm');
@@ -300,13 +385,14 @@ async function removeFile(name){
 }
 async function start(){
   const n=document.getElementById('chunks').value||8;
+  const feat=document.getElementById('featured').value||null;
   document.getElementById('go').disabled=true;
   document.getElementById('result').textContent='Building...';
   const log=document.getElementById('log');
   log.style.display='block'; log.textContent='';
   const r=await fetch('/build',{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({chunks:parseInt(n)})});
+    body:JSON.stringify({chunks:parseInt(n), featured:feat})});
   const j=await r.json(); job=j.id;
   timer=setInterval(poll,2000);
 }
@@ -360,6 +446,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(recent_comps())
         elif parsed.path == "/pool":
             self._json(pool_files())
+        elif parsed.path == "/preview":
+            q = urllib.parse.parse_qs(parsed.query)
+            name = q.get("name", [None])[0]
+            data, mime = preview_thumb(name)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif parsed.path == "/status":
             q = urllib.parse.parse_qs(parsed.query)
             job_id = q.get("id", [None])[0]
@@ -428,11 +527,15 @@ class Handler(BaseHTTPRequestHandler):
             data = {}
         chunks = int(data.get("chunks", 8))
         chunks = max(1, min(20, chunks))
+        featured = safe_pool_name(data.get("featured") or "")
+        if featured and not os.path.isfile(os.path.join(POOL, featured)):
+            featured = None
         job_id = str(int(time.time() * 1000))
         with jobs_lock:
             jobs[job_id] = {"status": "running", "log": [], "link": None,
                             "output": None}
-        t = threading.Thread(target=run_build, args=(job_id, chunks),
+        t = threading.Thread(target=run_build,
+                             args=(job_id, chunks, featured),
                              daemon=True)
         t.start()
         self._json({"id": job_id})

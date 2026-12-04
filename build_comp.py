@@ -63,7 +63,10 @@ RANDOM (point at folders, it picks everything)
   clips from /home/phishy/tng-vialle/, stills from
   /home/phishy/random-inputs/. Point at other folders with
   --clips-dir / --images-dir. Use --seed N to get the same random
-  comp again. The script prints the layout it picked for each chunk,
+  comp again, and --featured FILE to guarantee one pool file
+  (image or video) shows up in a single chunk -- a favored weight
+  for that build only, not a permanent pin. The script prints the
+  layout it picked for each chunk,
   so you can copy that into a spec file if you want to re-run it.
   The curated short-clip pool lives in /home/phishy/random-inputs/
   -- drop new clips and stills in there and point --clips-dir and
@@ -720,11 +723,33 @@ def cmd_random(args):
     print(f"random: {len(videos)} video(s) from {clips_dir}, "
           f"{len(images)} image(s) from {images_dir}, "
           f"{args.chunks} chunks x {chunk:g}s", flush=True)
+    # --featured: one pool file guaranteed to appear in a single
+    # randomly-chosen chunk (a favored weight, not a permanent pin).
+    feat_path = None
+    feat_is_video = False
+    feat_idx = None
+    if args.featured:
+        feat_path = resolve(args.featured, clips_dir,
+                            other_folder=images_dir)
+        if not os.path.isfile(feat_path):
+            print(f"ERROR: featured file not found: {args.featured}",
+                  file=sys.stderr)
+            sys.exit(1)
+        feat_is_video = (os.path.splitext(feat_path)[1].lower()
+                         in VIDEO_EXTS)
+        feat_idx = random.randrange(args.chunks)
+        print(f"  featured: {os.path.basename(feat_path)} "
+              f"-> chunk {feat_idx + 1:02d}", flush=True)
     for n in range(1, args.chunks + 1):
         layout = random.choice(layouts)
         n_clips, n_imgs = LAYOUTS[layout]
         clip_paths = pick(videos, n_clips)
         clips = []
+        is_feat_chunk = (feat_idx is not None and n - 1 == feat_idx)
+        if is_feat_chunk and feat_is_video:
+            # Featured video takes the first clip slot, so it is
+            # guaranteed on screen in this chunk.
+            clip_paths[0] = feat_path
         for p in clip_paths:
             try:
                 clips.append(Clip(p, args.transpose))
@@ -733,20 +758,36 @@ def cmd_random(args):
                 sys.exit(1)
         center = None
         if n_imgs:
-            # The center is whatever the roll picks -- a still, a
-            # GIF, or a video. No forcing it to be a still. Pick
-            # from the full pool (videos + images), but never the
-            # same file as a clip in this chunk -- that's how you
-            # get all five panels showing the same girl. If every
-            # file is already a clip in this chunk, fall back to
-            # the full pool.
-            used = {os.path.basename(c.path) for c in clips}
-            pool = [p for p in videos + images
-                    if os.path.basename(p) not in used]
-            pool = sorted(set(pool))
-            pick_path = random.choice(pool if pool else videos + images)
+            if is_feat_chunk and not feat_is_video:
+                # Featured still is the center of this chunk.
+                try:
+                    center = Clip(feat_path, args.transpose)
+                except ValueError as e:
+                    print(f"ERROR random chunk {n}: {e}", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                # The center is whatever the roll picks -- a still, a
+                # GIF, or a video. No forcing it to be a still. Pick
+                # from the full pool (videos + images), but never the
+                # same file as a clip in this chunk -- that's how you
+                # get all five panels showing the same girl. If every
+                # file is already a clip in this chunk, fall back to
+                # the full pool.
+                used = {os.path.basename(c.path) for c in clips}
+                pool = [p for p in videos + images
+                        if os.path.basename(p) not in used]
+                pool = sorted(set(pool))
+                pick_path = random.choice(pool if pool else videos + images)
+                try:
+                    center = Clip(pick_path, args.transpose)
+                except ValueError as e:
+                    print(f"ERROR random chunk {n}: {e}", file=sys.stderr)
+                    sys.exit(1)
+        elif is_feat_chunk and not feat_is_video:
+            # Featured still, but this layout has no center slot --
+            # put it in the first clip slot instead (holds still).
             try:
-                center = Clip(pick_path, args.transpose)
+                clips[0] = Clip(feat_path, args.transpose)
             except ValueError as e:
                 print(f"ERROR random chunk {n}: {e}", file=sys.stderr)
                 sys.exit(1)
@@ -930,6 +971,12 @@ def main():
                              help="output file (default: random-<date>.mp4)")
         rand_ap.add_argument("--seed", type=int, default=None,
                              help="random seed -- same seed, same comp")
+        rand_ap.add_argument("--featured", metavar="FILE", default=None,
+                             help="a pool file (image or video) that is "
+                                  "guaranteed to appear in one chunk -- a "
+                                  "favored weight, not a permanent pin. "
+                                  "Bare filename, looked up in the pool "
+                                  "folders.")
         rand_ap.add_argument("--transpose", action="append", metavar="SUBSTR",
                              default=[],
                              help="video sources whose filename contains "
