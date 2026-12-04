@@ -408,19 +408,34 @@ def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
         if center.is_image:
             center_inputs = (["-loop", "1", "-framerate", "30",
                               "-t", str(d), "-i", center.path])
+            # A still is the same frame every time, so one stream
+            # feeds all four overlays fine.
             center_fc = (
                 f"[1:v]scale=240:135:force_original_aspect_ratio=increase,"
                 f"crop=240:135:(iw-ow)/2:(ih-oh)/2,format=yuv420p[img];")
+            overlays = (
+                f"[base][img]overlay=10:10[t1];"
+                f"[t1][img]overlay=W-w-10:10[t2];"
+                f"[t2][img]overlay=10:H-h-10[t3];"
+                f"[t3][img]overlay=W-w-10:H-h-10,format=yuv420p[vout];")
         else:
             center_inputs = center.input_args(c_start, d)
-            center_fc = f"[1:v]{panel_filter(center, 240, 135)}[img];"
+            # Split the center into 4 copies, one per overlay. A
+            # single stream fed to 4 overlays desyncs -- each
+            # overlay pulls frames independently, so only the first
+            # corner gets the center and the rest show the base
+            # video (or a stale frame).
+            center_fc = (f"[1:v]{panel_filter(center, 240, 135)},"
+                         f"split=4[img1][img2][img3][img4];")
+            overlays = (
+                f"[base][img1]overlay=10:10[t1];"
+                f"[t1][img2]overlay=W-w-10:10[t2];"
+                f"[t2][img3]overlay=10:H-h-10[t3];"
+                f"[t3][img4]overlay=W-w-10:H-h-10,format=yuv420p[vout];")
         fc = (
             f"[0:v]{panel_filter(v, 1280, 720, yoff_top=top)}[base];"
             f"{center_fc}"
-            f"[base][img]overlay=10:10[t1];"
-            f"[t1][img]overlay=W-w-10:10[t2];"
-            f"[t2][img]overlay=10:H-h-10[t3];"
-            f"[t3][img]overlay=W-w-10:H-h-10,format=yuv420p[vout];"
+            f"{overlays}"
             f"{audio_filter(v, d)}")
         inputs = v.input_args(starts[0], d) + center_inputs
 
