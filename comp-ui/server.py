@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Comp UI -- a tiny web page on Debian to spin random comps.
+
+Serves one page (button + chunks input) and runs make_random.sh in
+the background. When the build finishes it scans Jellyfin, looks up
+the new item's Id in the Jellyfin DB, and hands back a deep link.
+If Jellyfin hasn't indexed the file yet it restarts Jellyfin (the
+known fix for the indexing stall) and retries.
+
+Standard library only. Run as the phishy user on Debian.
+Port 8097. No login -- Tailscale/LAN only, not public.
+"""
+import json
+import os
+import re
+import sqlite3
+import shutil
+import subprocess
+import threading
+import time
+import urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = 8097
+TNG = "/home/phishy/tng-vialle"
+POOL = "/home/phishy/random-inputs"
+DB = "/home/phishy/jellyfin-native/config/data/jellyfin.db"
+JF_URL = "http://debian.tail8977ff.ts.net:8096"
+USER_ID = "8622FEA7-EEB2-4DF5-BE61-1DE22F245845"
+# Only video/still files belong in the pool.
+ALLOWED_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".gif",
+                ".jpg", ".jpeg", ".png", ".webp"}
+
+jobs = {}
+jobs_lock = threading.Lock()
+
+
+def safe_pool_name(name):
+    """Basename only, no path traversal, allowed extension."""
+    base = os.path.basename(name or "")
+    if not base or base.startswith("."):
+        return None
+    if os.path.splitext(base)[1].lower() not in ALLOWED_EXTS:
+        return None
+    return base
+
+
+def pool_files():
+    out = []
+    try:
+        for f in sorted(os.listdir(POOL)):
+            p = os.path.join(POOL, f)
+            if os.path.isfile(p):
+                out.append({"name": f,
+                            "size": os.path.getsize(p),
+                            "mtime": os.path.getmtime(p)})
+    except Exception:
+        pass
+    return out
+
+
+def parse_multipart(body, boundary):
+    """Yield (filename, bytes) for each file part. Minimal parser:
+    split on the boundary, read Content-Disposition for the filename,
+    and take everything after the blank line up to the trailing CRLF."""
+    parts = []
+    delim = b"--" + boundary
+    for chunk in body.split(delim):
+        if not chunk or chunk in (b"--", b"--\r\n"):
+            continue
+        if b"\r\n\r\n" not in chunk:
+            continue
+        head, data = chunk.split(b"\r\n\r\n", 1)
+        # Strip the trailing CRLF before the next boundary.
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        if data.endswith(b"--"):
+            data = data[:-2]
+        m = re.search(rb'filename="([^"]*)"', head)
+        if not m:
+            continue
+        fname = m.group(1).decode("utf-8", "replace")
+        parts.append((fname, data))
+    return parts
+
+
+def jf_item_id(name):
+    """Look up a Jellyfin item Id by filename (read-only copy of DB)."""
+    tmp = "/tmp/comp_ui_jf.db"
+    try:
+        shutil.copy(DB, tmp)
+        db = sqlite3.connect(tmp)
+        cur = db.cursor()
+        cur.execute("SELECT Id FROM BaseItems WHERE Path LIKE ?",
+                    ("%" + name, ))
+        row = cur.fetchone()
+        db.close()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
+def trigger_scan():
+    subprocess.run(["python3", "/tmp/trigger_scan.py"],
+                   capture_output=True, timeout=60)
+
+
+def restart_jellyfin():
+    subprocess.run(["systemctl", "--user", "restart", "jellyfin"],
+                   capture_output=True, timeout=60)
+    time.sleep(25)
+
+
+def run_build(job_id, chunks):
+    """Build one random comp, then resolve its Jellyfin link."""
+    job = jobs[job_id]
+    out_name = "random-" + datetime.now().strftime("%Y%m%d-%H%M") + ".mp4"
+    cmd = ["bash", "/home/phishy/make_random.sh", str(chunks)]
+    job["log"].append(f"$ {' '.join(cmd)}\n")
+    job["output"] = out_name
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1)
+        for line in proc.stdout:
+            job["log"].append(line)
+        proc.wait()
+        if proc.returncode != 0:
+            job["status"] = "failed"
+            job["log"].append(f"build exited {proc.returncode}\n")
+            return
+    except Exception as e:
+        job["status"] = "failed"
+        job["log"].append(f"error: {e}\n")
+        return
+    # Build done. Find the file, then its Jellyfin Id.
+    path = os.path.join(TNG, out_name)
+    if not os.path.isfile(path):
+        # make_random.sh names by minute; fall back to newest random.
+        cands = sorted(
+            (f for f in os.listdir(TNG)
+             if f.startswith("random-") and f.endswith(".mp4")),
+            key=lambda f: os.path.getmtime(os.path.join(TNG, f)))
+        if cands:
+            out_name = cands[-1]
+            path = os.path.join(TNG, out_name)
+            job["output"] = out_name
+    job["log"].append("build done, resolving Jellyfin link...\n")
+    item_id = None
+    for attempt in range(3):
+        trigger_scan()
+        for _ in range(18):
+            item_id = jf_item_id(out_name)
+            if item_id:
+                break
+            time.sleep(5)
+        if item_id:
+            break
+        job["log"].append("not indexed yet, restarting Jellyfin...\n")
+        restart_jellyfin()
+    if item_id:
+        job["link"] = (f"{JF_URL}/web/index.html#!/details?id={item_id}")
+        job["status"] = "done"
+        job["log"].append(f"link: {job['link']}\n")
+    else:
+        job["status"] = "done_no_link"
+        job["log"].append(
+            "built, but Jellyfin hasn't indexed it yet. "
+            "Restart Jellyfin and rescan, or open the file in the "
+            "Laptop library.\n")
+
+
+def recent_comps():
+    out = []
+    try:
+        files = sorted(
+            (f for f in os.listdir(TNG)
+             if f.startswith("random-") and f.endswith(".mp4")),
+            key=lambda f: os.path.getmtime(os.path.join(TNG, f)),
+            reverse=True)[:10]
+        for f in files:
+            item_id = jf_item_id(f)
+            link = (f"{JF_URL}/web/index.html#!/details?id={item_id}"
+                    if item_id else None)
+            out.append({
+                "name": f,
+                "size": os.path.getsize(os.path.join(TNG, f)),
+                "mtime": os.path.getmtime(os.path.join(TNG, f)),
+                "link": link,
+            })
+    except Exception:
+        pass
+    return out
+
+
+PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport"
+content="width=device-width, initial-scale=1">
+<title>Random Comp</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;
+max-width:640px;margin:0 auto;padding:20px}
+h1{font-size:22px}
+button{font-size:18px;padding:12px 24px;background:#7b2ff7;color:#fff;
+border:0;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.5}
+input{font-size:16px;padding:8px;width:70px;border-radius:6px;
+border:1px solid #555;background:#222;color:#eee}
+#log{background:#000;color:#0f0;padding:12px;border-radius:8px;
+white-space:pre-wrap;font-family:monospace;font-size:13px;
+max-height:300px;overflow:auto;margin-top:16px}
+a{color:#8ab4ff}
+ul{padding-left:20px}
+li{margin:6px 0}
+.small{color:#999;font-size:13px}
+</style></head>
+<body>
+<h1>Random Comp</h1>
+<p class="small">Builds a random comp from /home/phishy/random-inputs/
+(44 files) and drops it in Jellyfin.</p>
+<label>Chunks <input id="chunks" type="number" value="8" min="1" max="20"></label>
+<span class="small">8 chunks = 120s</span><br><br>
+<button id="go" onclick="start()">Make a random comp</button>
+<div id="result" style="margin-top:16px"></div>
+<div id="log" style="display:none"></div>
+<h2 style="font-size:16px;margin-top:28px">Recent randoms</h2>
+<ul id="recents"></ul>
+<h2 style="font-size:16px;margin-top:28px">Random sources
+<span class="small" id="poolcount"></span></h2>
+<p class="small">Files in /home/phishy/random-inputs/ — this is the pool
+the randomizer picks from. Add clips or stills; the three personal
+photos are never used.</p>
+<input type="file" id="files" multiple
+accept="video/*,image/*,.gif" style="margin-bottom:8px"><br>
+<button id="up" onclick="upload()">Add to pool</button>
+<span id="upmsg" class="small"></span>
+<ul id="pool"></ul>
+<script>
+let job=null, timer=null;
+async function loadRecents(){
+  const r=await fetch('/recents'); const list=await r.json();
+  document.getElementById('recents').innerHTML=list.map(c=>{
+    const mb=(c.size/1048576).toFixed(1);
+    const d=new Date(c.mtime*1000).toLocaleString();
+    return '<li>'+(c.link?'<a href="'+c.link+'">'+c.name+'</a>':c.name)
+      +' <span class="small">'+mb+' MB &middot; '+d+'</span></li>';
+  }).join('')||'<li class="small">none yet</li>';
+}
+async function loadPool(){
+  const r=await fetch('/pool'); const list=await r.json();
+  document.getElementById('poolcount').textContent='('+list.length+' files)';
+  document.getElementById('pool').innerHTML=list.map(c=>{
+    const mb=(c.size/1048576).toFixed(1);
+    return '<li>'+c.name+' <span class="small">'+mb+' MB</span> '
+      +'<button style="font-size:12px;padding:2px 8px" '
+      +'onclick="removeFile(\''+c.name.replace(/'/g,"\\'")+'\')">remove</button></li>';
+  }).join('')||'<li class="small">pool is empty</li>';
+}
+async function upload(){
+  const inp=document.getElementById('files');
+  if(!inp.files.length){document.getElementById('upmsg').textContent='pick files first';return;}
+  const fd=new FormData();
+  for(const f of inp.files) fd.append('file',f);
+  document.getElementById('up').disabled=true;
+  document.getElementById('upmsg').textContent='Uploading...';
+  const r=await fetch('/upload',{method:'POST',body:fd});
+  const j=await r.json();
+  document.getElementById('up').disabled=false;
+  document.getElementById('upmsg').textContent=
+    'saved '+(j.saved||[]).length+' file(s)'
+    +(j.skipped&&j.skipped.length?' -- skipped: '+j.skipped.join(', '):'');
+  inp.value='';
+  loadPool();
+}
+async function removeFile(name){
+  if(!confirm('Remove '+name+' from the pool?')) return;
+  await fetch('/delete',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name})});
+  loadPool();
+}
+async function start(){
+  const n=document.getElementById('chunks').value||8;
+  document.getElementById('go').disabled=true;
+  document.getElementById('result').textContent='Building...';
+  const log=document.getElementById('log');
+  log.style.display='block'; log.textContent='';
+  const r=await fetch('/build',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({chunks:parseInt(n)})});
+  const j=await r.json(); job=j.id;
+  timer=setInterval(poll,2000);
+}
+async function poll(){
+  const r=await fetch('/status?id='+job); const j=await r.json();
+  const log=document.getElementById('log');
+  log.textContent=j.log.join('');
+  log.scrollTop=log.scrollHeight;
+  if(j.status==='running') return;
+  clearInterval(timer);
+  document.getElementById('go').disabled=false;
+  const res=document.getElementById('result');
+  if(j.status==='done'&&j.link){
+    res.innerHTML='Done: <a href="'+j.link+'">'+j.output+'</a>';
+  } else if(j.status==='done_no_link'){
+    res.textContent='Built '+j.output+' but Jellyfin has not indexed it yet. Try again in a minute.';
+  } else {
+    res.textContent='Build failed -- see log.';
+  }
+  loadRecents();
+  loadPool();
+}
+loadRecents();
+loadPool();
+</script></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/":
+            body = PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/recents":
+            self._json(recent_comps())
+        elif parsed.path == "/pool":
+            self._json(pool_files())
+        elif parsed.path == "/status":
+            q = urllib.parse.parse_qs(parsed.query)
+            job_id = q.get("id", [None])[0]
+            with jobs_lock:
+                job = jobs.get(job_id)
+            if not job:
+                self._json({"error": "unknown job"}, 404)
+                return
+            self._json({"status": job["status"], "log": job["log"],
+                        "link": job.get("link"),
+                        "output": job.get("output")})
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/upload":
+            ctype = self.headers.get("Content-Type", "")
+            m = re.search(r"boundary=([^;]+)", ctype)
+            if not m:
+                self._json({"error": "need multipart boundary"}, 400)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            saved, skipped = [], []
+            for fname, data in parse_multipart(
+                    body, m.group(1).strip().encode()):
+                name = safe_pool_name(fname)
+                if not name:
+                    skipped.append(fname)
+                    continue
+                dest = os.path.join(POOL, name)
+                with open(dest, "wb") as f:
+                    f.write(data)
+                saved.append({"name": name, "size": len(data)})
+            self._json({"saved": saved, "skipped": skipped,
+                        "pool_count": len(pool_files())})
+            return
+        if parsed.path == "/delete":
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                data = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                data = {}
+            name = safe_pool_name(data.get("name", ""))
+            if not name:
+                self._json({"error": "bad name"}, 400)
+                return
+            dest = os.path.join(POOL, name)
+            if os.path.isfile(dest):
+                os.remove(dest)
+                self._json({"deleted": name,
+                            "pool_count": len(pool_files())})
+            else:
+                self._json({"error": "not found"}, 404)
+            return
+        if parsed.path != "/build":
+            self.send_response(404)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            data = {}
+        chunks = int(data.get("chunks", 8))
+        chunks = max(1, min(20, chunks))
+        job_id = str(int(time.time() * 1000))
+        with jobs_lock:
+            jobs[job_id] = {"status": "running", "log": [], "link": None,
+                            "output": None}
+        t = threading.Thread(target=run_build, args=(job_id, chunks),
+                             daemon=True)
+        t.start()
+        self._json({"id": job_id})
+
+
+if __name__ == "__main__":
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"comp-ui listening on :{PORT}", flush=True)
+    srv.serve_forever()

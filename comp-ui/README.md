@@ -1,0 +1,45 @@
+# comp-ui — web page to spin random comps
+
+A tiny web UI (Python standard library only, no dependencies) that
+sits on the same box as `build_comp.py` and Jellyfin. It lets you
+spin a random comp from your phone or browser without asking Data
+or SSHing in.
+
+## What it does
+
+- **Make a random comp** — pick a chunk count (8 = 120s), hit the
+  button. It runs `make_random.sh` in the background, shows the
+  build log live, and hands you the Jellyfin link when it's done.
+  If Jellyfin stalls on indexing (it does, often), the page restarts
+  Jellyfin and retries until the link resolves.
+- **Recent randoms** — the last 10 `random-*.mp4` files with their
+  Jellyfin links.
+- **Random sources** — the pool (`/home/phishy/random-inputs/`).
+  Upload clips or stills straight from the page, see what's in the
+  pool, and remove files you don't want anymore. Only video/still
+  files are accepted; the three personal photos are never used by
+  the randomizer.
+
+## Run it
+
+On the Debian box (the one running Jellyfin):
+
+```bash
+mkdir -p ~/comp-ui
+cp server.py ~/comp-ui/
+cp comp-ui.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now comp-ui.service
+```
+
+Then open `http://debian.tail8977ff.ts.net:8097/` (or the box's LAN
+address on port 8097).
+
+## Notes
+
+- Port **8097**. Jellyfin is on 8096.
+- No login. It's reachable only on Tailscale/LAN, not public.
+  Don't expose the port to the internet.
+- It runs as your user, so it can only touch files you own.
+- Uploads are capped by file type (mp4/mov/mkv/webm/gif/jpg/png/
+  webp) and by basename — no path traversal.

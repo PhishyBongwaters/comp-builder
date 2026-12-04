@@ -1,0 +1,12 @@
+[Unit]
+Description=Random comp web UI
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/phishy/comp-ui/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
