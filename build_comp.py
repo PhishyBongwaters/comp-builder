@@ -39,18 +39,21 @@ IMAGES AND VIDEOS ARE INTERCHANGEABLE
   It doesn't care if a file is a still image or a video:
     - an image in a video slot (single/double/double-h/quad, or a
       triple's side) just holds still for the whole chunk
-    - a video in an image slot (a triple/corners center, or
-      --centers) has one frame pulled out of it (2s in) and that
-      frame is the still
+    - in a timeline spec or synced climax, a video in an image slot
+      (a triple/corners center, or --centers) has one frame pulled
+      out of it (2s in) and that frame is the still
+    - in random mode, a video picked for the center PLAYS in the
+      middle (or in the corners) -- the roll decides, it could be
+      three stills, three videos, or a mix
   So you can drop a photo into a quad, or use a clip as a center.
 
 LAYOUTS (timeline spec, one chunk per line)
   single <clip>                  one clip, full screen
   double <left> <right>          two clips side by side
   double-h <top> <bottom>        two clips stacked top/bottom
-  triple <side> <center-img>     video mirrored left+right, still in middle
+  triple <side> <center>         video mirrored left+right, center in middle
   quad <tl> <tr> <bl> <br>       four clips, two rows of two
-  corners <video> <img>          full video, same still in all 4 corners
+  corners <video> <center>       full video, same center in all 4 corners
   Add xN at the end of a line to repeat that chunk N times.
   Lines starting with # are comments. Blank lines are ignored.
 
@@ -331,8 +334,9 @@ def audio_filter(clip, chunk):
 def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
                rotate_center=False):
     """Render one chunk of `chunk` seconds. `clips` is a list of Clip
-    objects in layout order; `center` is an image path (triple/corners)
-    or None."""
+    objects in layout order; `center` is a Clip (triple/corners) or
+    None. A still center is looped with a slow zoom; a video center
+    plays, cropped to the panel."""
     out = os.path.join(out_dir, f"seg_{n:02d}.mp4")
     starts = [c.next_start(chunk) for c in clips]
     top = "notable" in clips[0].name.lower()
@@ -364,14 +368,22 @@ def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
 
     elif layout == "triple":
         side = clips[0]
+        c_start = center.next_start(d) if center else 0.0
+        if center.is_image:
+            # Still center: loop it with a slow zoom.
+            center_inputs = (["-loop", "1", "-framerate", "30",
+                              "-t", str(d), "-i", center.path])
+            center_fc = f"[1:v]{image_center_filter(d, rotate_center)}[m];"
+        else:
+            # Video center: it plays, cropped to the middle panel.
+            center_inputs = center.input_args(c_start, d)
+            center_fc = (f"[1:v]{panel_filter(center, 428, 720)}[m];")
         fc = (
             f"[0:v]{panel_filter(side, 426, 720, yoff_top=top)}[l];"
-            f"[1:v]{image_center_filter(d, rotate_center)}[m];"
+            f"{center_fc}"
             f"[0:v]{panel_filter(side, 426, 720, yoff_top=top)},hflip[r];"
             f"[l][m][r]hstack=inputs=3[vout];{audio_filter(side, d)}")
-        inputs = (side.input_args(starts[0], d) +
-                  ["-loop", "1", "-framerate", "30", "-t", str(d),
-                   "-i", center])
+        inputs = side.input_args(starts[0], d) + center_inputs
 
     elif layout == "quad":
         tl, tr, bl, br = clips
@@ -389,19 +401,28 @@ def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
 
     elif layout == "corners":
         v = clips[0]
-        # Full video with the still small in all four corners.
+        # Full video with the center small in all four corners.
+        # A still center is scaled and overlaid; a video center
+        # plays in each corner.
+        c_start = center.next_start(d) if center else 0.0
+        if center.is_image:
+            center_inputs = (["-loop", "1", "-framerate", "30",
+                              "-t", str(d), "-i", center.path])
+            center_fc = (
+                f"[1:v]scale=240:135:force_original_aspect_ratio=increase,"
+                f"crop=240:135:(iw-ow)/2:(ih-oh)/2,format=yuv420p[img];")
+        else:
+            center_inputs = center.input_args(c_start, d)
+            center_fc = f"[1:v]{panel_filter(center, 240, 135)}[img];"
         fc = (
             f"[0:v]{panel_filter(v, 1280, 720, yoff_top=top)}[base];"
-            f"[1:v]scale=240:135:force_original_aspect_ratio=increase,"
-            f"crop=240:135:(iw-ow)/2:(ih-oh)/2,format=yuv420p[img];"
+            f"{center_fc}"
             f"[base][img]overlay=10:10[t1];"
             f"[t1][img]overlay=W-w-10:10[t2];"
             f"[t2][img]overlay=10:H-h-10[t3];"
             f"[t3][img]overlay=W-w-10:H-h-10,format=yuv420p[vout];"
             f"{audio_filter(v, d)}")
-        inputs = (v.input_args(starts[0], d) +
-                  ["-loop", "1", "-framerate", "30", "-t", str(d),
-                   "-i", center])
+        inputs = v.input_args(starts[0], d) + center_inputs
 
     else:
         raise ValueError(f"unknown layout: {layout}")
@@ -526,22 +547,39 @@ def render_image_clip(image_path, out_path, chunk):
 
 def build_timeline(out_abs, workdir, units, args):
     os.makedirs(workdir, exist_ok=True)
-    # A video in a center slot: pull one frame out of it and use that
-    # as the still. One frame per source video, reused by every chunk
-    # that names it. The frame file keeps the source's stem so that
+    # Normalize every center to a Clip object.
+    # A Clip center (random mode) is whatever the roll picked: a
+    # still stays a still, a video plays, and a GIF is pre-rendered
+    # to a chunk-length mp4 so it plays too (a GIF fed straight
+    # into the filter graph stalls, and -loop 1 is rejected by the
+    # gif demuxer).
+    # A string center (spec/synced mode) keeps the old behavior:
+    # a GIF or video center has one frame pulled out and used as
+    # the still. The frame file keeps the source's stem so that
     # --rotate SUBSTR still matches the original filename.
     frame_cache = {}
+    img_cache = {}
     for u in units:
         c = u.get("center")
         if not c:
             continue
-        # A GIF center: pull one frame out of it (a 15s GIF loop's
-        # load lands ~7s in, so grab that frame) and use it as the
-        # still. A GIF fed straight into the filter graph as a center
-        # stalls the same way a looped image does as a clip.
-        # Clamp the seek: a short GIF (0.9s) has no frame at 7s,
-        # so ffmpeg writes nothing but still exits 0, and the
-        # chunk build then dies on the missing frame file.
+        if isinstance(c, Clip):
+            if (c.is_image and
+                    os.path.splitext(c.path)[1].lower() == ".gif"):
+                key = (c.path, u["dur"])
+                if key not in img_cache:
+                    stem = os.path.splitext(c.name)[0]
+                    rendered = os.path.join(
+                        workdir, f"img_{stem}_{int(u['dur'])}s.mp4")
+                    render_image_clip(c.path, rendered, u["dur"])
+                    img_cache[key] = rendered
+                new_clip = Clip(img_cache[key], [])
+                new_clip.transpose = c.transpose
+                # Keep the original name so --rotate still matches.
+                new_clip.name = c.name
+                u["center"] = new_clip
+            continue
+        # String center (spec/synced mode).
         if os.path.splitext(c)[1].lower() == ".gif":
             if c not in frame_cache:
                 stem = os.path.splitext(os.path.basename(c))[0]
@@ -552,7 +590,7 @@ def build_timeline(out_abs, workdir, units, args):
                     t = min(7.0, max(0.0, info[0] - 0.1))
                 extract_frame(c, frame, t)
                 frame_cache[c] = frame
-            u["center"] = frame_cache[c]
+            u["center"] = Clip(frame_cache[c], args.transpose)
         elif not is_image(c):
             if c not in frame_cache:
                 stem = os.path.splitext(os.path.basename(c))[0]
@@ -565,12 +603,13 @@ def build_timeline(out_abs, workdir, units, args):
                     t = 0.0
                 extract_frame(c, frame, t)
                 frame_cache[c] = frame
-            u["center"] = frame_cache[c]
+            u["center"] = Clip(frame_cache[c], args.transpose)
+        else:
+            u["center"] = Clip(c, args.transpose)
     # An image in a video slot: pre-render it to a chunk-length mp4
     # first (see render_image_clip -- a looped image fed straight
     # into the filter graph stalls). One render per image per chunk
     # length, reused by every chunk that names it.
-    img_cache = {}
     for u in units:
         for i, c in enumerate(u["clips"]):
             if c.is_image:
@@ -590,7 +629,7 @@ def build_timeline(out_abs, workdir, units, args):
     for n, u in enumerate(units, 1):
         rotate = False
         if u["center"]:
-            rotate = any(s in os.path.basename(u["center"])
+            rotate = any(s in u["center"].name
                          for s in args.rotate)
         build_unit(workdir, n, u["layout"], u["clips"], u["center"],
                    u["dur"], args.transpose, rotate_center=rotate)
@@ -679,21 +718,28 @@ def cmd_random(args):
                 sys.exit(1)
         center = None
         if n_imgs:
-            # Never use the same file as both a clip and the center
-            # in one chunk -- that's how you get all five panels
-            # showing the same girl (the clips pool and the images
-            # pool overlap, so an independent pick can land on the
-            # same file twice). If every image is already a clip in
-            # this chunk, fall back to the full pool.
+            # The center is whatever the roll picks -- a still, a
+            # GIF, or a video. No forcing it to be a still. Pick
+            # from the full pool (videos + images), but never the
+            # same file as a clip in this chunk -- that's how you
+            # get all five panels showing the same girl. If every
+            # file is already a clip in this chunk, fall back to
+            # the full pool.
             used = {os.path.basename(c.path) for c in clips}
-            pool = [p for p in images
+            pool = [p for p in videos + images
                     if os.path.basename(p) not in used]
-            center = random.choice(pool if pool else images)
+            pool = sorted(set(pool))
+            pick_path = random.choice(pool if pool else videos + images)
+            try:
+                center = Clip(pick_path, args.transpose)
+            except ValueError as e:
+                print(f"ERROR random chunk {n}: {e}", file=sys.stderr)
+                sys.exit(1)
         units.append({"layout": layout, "clips": clips,
                       "center": center, "dur": chunk, "line": n})
         names = [os.path.basename(c.path) for c in clips]
         if center:
-            names.append(os.path.basename(center))
+            names.append(os.path.basename(center.path))
         print(f"  chunk {n:02d} {layout}: {' | '.join(names)}",
               flush=True)
     out_name = args.output
