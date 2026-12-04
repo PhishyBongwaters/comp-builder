@@ -234,7 +234,7 @@ photos are never used.</p>
 <input type="file" id="files" multiple
 accept="video/*,image/*,.gif" style="margin-bottom:8px"><br>
 <button id="up" onclick="upload()">Add to pool</button>
-<span id="upmsg" class="small"></span>
+<div id="upmsg" style="margin-top:10px;font-size:15px"></div>
 <ul id="pool"></ul>
 <script>
 let job=null, timer=null;
@@ -253,23 +253,41 @@ async function loadPool(){
   document.getElementById('pool').innerHTML=list.map(c=>{
     const mb=(c.size/1048576).toFixed(1);
     return '<li>'+c.name+' <span class="small">'+mb+' MB</span> '
-      +'<button style="font-size:12px;padding:2px 8px" '
-      +'onclick="removeFile(\''+c.name.replace(/'/g,"\\'")+'\')">remove</button></li>';
+      +'<button class="rm" data-name="'+encodeURIComponent(c.name)+'" '
+      +'style="font-size:12px;padding:2px 8px">remove</button></li>';
   }).join('')||'<li class="small">pool is empty</li>';
 }
+document.getElementById('pool').addEventListener('click',e=>{
+  const b=e.target.closest('button.rm');
+  if(!b) return;
+  removeFile(decodeURIComponent(b.dataset.name));
+});
 async function upload(){
   const inp=document.getElementById('files');
-  if(!inp.files.length){document.getElementById('upmsg').textContent='pick files first';return;}
+  const msg=document.getElementById('upmsg');
+  if(!inp.files.length){msg.innerHTML='<b style="color:#ff9">Pick files first.</b>';return;}
+  const names=[...inp.files].map(f=>f.name);
   const fd=new FormData();
   for(const f of inp.files) fd.append('file',f);
   document.getElementById('up').disabled=true;
-  document.getElementById('upmsg').textContent='Uploading...';
-  const r=await fetch('/upload',{method:'POST',body:fd});
-  const j=await r.json();
-  document.getElementById('up').disabled=false;
-  document.getElementById('upmsg').textContent=
-    'saved '+(j.saved||[]).length+' file(s)'
-    +(j.skipped&&j.skipped.length?' -- skipped: '+j.skipped.join(', '):'');
+  msg.innerHTML='Uploading '+names.length+' file(s)...';
+  try{
+    const r=await fetch('/upload',{method:'POST',body:fd});
+    const j=await r.json();
+    document.getElementById('up').disabled=false;
+    if(!r.ok){msg.innerHTML='<b style="color:#f66">Upload failed: '+(j.error||r.status)+'</b>';return;}
+    const saved=(j.saved||[]).map(s=>s.name);
+    const total=j.pool_count;
+    let html='<b style="color:#6f6">Added to pool: '+saved.join(', ')+'</b>';
+    html+='<br><span class="small">Pool is now '+total+' files.</span>';
+    if(j.skipped&&j.skipped.length){
+      html+='<br><span style="color:#ff9">Skipped (not a video/still): '+j.skipped.join(', ')+'</span>';
+    }
+    msg.innerHTML=html;
+  }catch(e){
+    document.getElementById('up').disabled=false;
+    msg.innerHTML='<b style="color:#f66">Upload failed: '+e+'</b>';
+  }
   inp.value='';
   loadPool();
 }
