@@ -416,6 +416,7 @@ def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
             center_fc = (
                 f"[1:v]scale=240:135:force_original_aspect_ratio=increase,"
                 f"crop=240:135:(iw-ow)/2:(ih-oh)/2,format=yuv420p[img];")
+            quadrants = ""
             overlays = (
                 f"[base][img]overlay=10:10[t1];"
                 f"[t1][img]overlay=W-w-10:10[t2];"
@@ -430,14 +431,28 @@ def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
             # video (or a stale frame).
             center_fc = (f"[1:v]{panel_filter(center, 240, 135)},"
                          f"split=4[img1][img2][img3][img4];")
+            # The serial overlay chain re-times the 3rd/4th
+            # overlays one frame late (bottom corners lag top by
+            # exactly one frame). Overlay each corner onto its own
+            # quadrant of the base in parallel instead, then
+            # reassemble with xstack.
+            quadrants = (
+                "[base]split=4[b1][b2][b3][b4];"
+                "[b1]crop=640:360:0:0[qtl];"
+                "[b2]crop=640:360:640:0[qtr];"
+                "[b3]crop=640:360:0:360[qbl];"
+                "[b4]crop=640:360:640:360[qbr];")
             overlays = (
-                f"[base][img1]overlay=10:10[t1];"
-                f"[t1][img2]overlay=W-w-10:10[t2];"
-                f"[t2][img3]overlay=10:H-h-10[t3];"
-                f"[t3][img4]overlay=W-w-10:H-h-10,format=yuv420p[vout];")
+                f"[qtl][img1]overlay=10:10[otl];"
+                f"[qtr][img2]overlay=390:10[otr];"
+                f"[qbl][img3]overlay=10:215[obl];"
+                f"[qbr][img4]overlay=390:215[obr];"
+                f"[otl][otr][obl][obr]xstack=inputs=4:"
+                f"layout=0_0|640_0|0_360|640_360,format=yuv420p[vout];")
         fc = (
             f"[0:v]{panel_filter(v, 1280, 720, yoff_top=top)}[base];"
             f"{center_fc}"
+            f"{quadrants}"
             f"{overlays}"
             f"{audio_filter(v, d)}")
         inputs = v.input_args(starts[0], d) + center_inputs
