@@ -31,6 +31,18 @@ USER_ID = "8622FEA7-EEB2-4DF5-BE61-1DE22F245845"
 # Only video/still files belong in the pool.
 ALLOWED_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".gif",
                 ".jpg", ".jpeg", ".png", ".webp"}
+# Filenames that never go into a comp, and never pinnable. Empty by
+# default -- mirrors EXCLUDED_NAMES in build_comp.py.
+EXCLUDED_NAMES = set()
+# Layout -> pin slots (panel names), in build order.
+PIN_SLOTS = {
+    "single": ["only"],
+    "double": ["left", "right"],
+    "double-h": ["top", "bottom"],
+    "triple": ["side", "center"],
+    "quad": ["tl", "tr", "bl", "br"],
+    "corners": ["video", "center"],
+}
 
 jobs = {}
 jobs_lock = threading.Lock()
@@ -54,7 +66,9 @@ def pool_files():
             if os.path.isfile(p):
                 out.append({"name": f,
                             "size": os.path.getsize(p),
-                            "mtime": os.path.getmtime(p)})
+                            "mtime": os.path.getmtime(p),
+                            # Excluded names are never pinnable.
+                            "pinnable": f not in EXCLUDED_NAMES})
     except Exception:
         pass
     return out
@@ -147,13 +161,26 @@ def preview_thumb(name):
         return f.read(), "image/jpeg"
 
 
-def run_build(job_id, chunks, featured=None):
-    """Build one random comp, then resolve its Jellyfin link."""
+def run_build(job_id, chunks, featured=None, pinned=None):
+    """Build one random comp, then resolve its Jellyfin link.
+    `pinned` is a dict {layout, pin, pin_slot, hold, duration} for
+    a pinned-panel build, which calls build_comp.py directly (same
+    code path as the CLI) instead of make_random.sh."""
     job = jobs[job_id]
     out_name = "random-" + datetime.now().strftime("%Y%m%d-%H%M") + ".mp4"
-    cmd = ["bash", "/home/phishy/make_random.sh", str(chunks)]
-    if featured:
-        cmd.append(featured)
+    if pinned:
+        cmd = ["python3", "-u", "/home/phishy/build_comp.py", "random",
+               "--layout", pinned["layout"],
+               "--pin", pinned["pin"],
+               "--pin-slot", pinned["pin_slot"],
+               "--hold", str(pinned["hold"]),
+               "--duration", str(pinned["duration"]),
+               "--clips-dir", POOL, "--images-dir", POOL,
+               "--output", os.path.join(TNG, out_name)]
+    else:
+        cmd = ["bash", "/home/phishy/make_random.sh", str(chunks)]
+        if featured:
+            cmd.append(featured)
     job["log"].append(f"$ {' '.join(cmd)}\n")
     job["output"] = out_name
     try:
@@ -269,6 +296,45 @@ border-radius:6px">
 <span class="small">or upload one to feature:</span>
 <input type="file" id="featfile" accept="video/*,image/*,.gif"
 onchange="uploadFeatured()" style="margin-top:4px"><br><br>
+<hr style="border-color:#333">
+<label><input type="checkbox" id="usepin" onchange="togglePin()"
+style="width:auto"> Pin one panel</label>
+<span class="small"> — one layout, one panel pinned for the whole
+comp, the rest random and swapping on their own clocks.</span>
+<div id="pinbox" style="display:none;margin-top:8px">
+<label>Layout
+<select id="playout" onchange="updatePinSlots()" style="font-size:15px;
+padding:8px;background:#222;color:#eee;border:1px solid #555;
+border-radius:6px">
+<option value="triple" selected>triple</option>
+<option value="double">double</option>
+<option value="quad">quad</option>
+<option value="corners">corners</option>
+<option value="double-h">double-h</option>
+<option value="single">single</option>
+</select></label><br><br>
+<label>Pin — one pool file, stays in its panel the whole comp
+(a video loops, a still holds):</label><br>
+<select id="pinfile" onchange="showPinPreview()" style="font-size:15px;
+padding:8px;max-width:100%;background:#222;color:#eee;border:1px solid #555;
+border-radius:6px">
+<option value="">(pick a pool file)</option>
+</select>
+<div id="pinprev" style="margin-top:8px"></div>
+<label>Pin slot
+<select id="pinslot" style="font-size:15px;padding:8px;
+background:#222;color:#eee;border:1px solid #555;border-radius:6px">
+</select></label>
+<span class="small">which panel the pin sits in</span><br><br>
+<label>Hold <input id="hold" type="number" value="15" min="5" max="60"
+step="5"></label>
+<span class="small">seconds each random panel holds before swapping
+(5s steps). A clip shorter than the hold plays once and swaps at
+its end — nothing loops to fill the time.</span><br><br>
+<label>Total <input id="duration" type="number" value="120" min="5"
+max="600" step="5"></label>
+<span class="small">seconds, whole comp</span><br>
+</div><br>
 <button id="go" onclick="start()">Make a random comp</button>
 <div id="result" style="margin-top:16px"></div>
 <div id="log" style="display:none"></div>
@@ -277,8 +343,7 @@ onchange="uploadFeatured()" style="margin-top:4px"><br><br>
 <h2 style="font-size:16px;margin-top:28px">Random sources
 <span class="small" id="poolcount"></span></h2>
 <p class="small">Files in /home/phishy/random-inputs/ — this is the pool
-the randomizer picks from. Add clips or stills; the three personal
-photos are never used.</p>
+the randomizer picks from. Add clips or stills.</p>
 <input type="file" id="files" multiple
 accept="video/*,image/*,.gif" style="margin-bottom:8px"><br>
 <button id="up" onclick="upload()">Add to pool</button>
@@ -286,6 +351,34 @@ accept="video/*,image/*,.gif" style="margin-bottom:8px"><br>
 <ul id="pool"></ul>
 <script>
 let job=null, timer=null;
+const PIN_SLOTS={single:['only'],double:['left','right'],
+  'double-h':['top','bottom'],triple:['side','center'],
+  quad:['tl','tr','bl','br'],corners:['video','center']};
+const PIN_DEFAULTS={single:'only',double:'left','double-h':'top',
+  triple:'center',quad:'tl',corners:'center'};
+function togglePin(){
+  const on=document.getElementById('usepin').checked;
+  document.getElementById('pinbox').style.display=on?'block':'none';
+  document.getElementById('chunks').disabled=on;
+  if(on) updatePinSlots();
+}
+function updatePinSlots(){
+  const layout=document.getElementById('playout').value;
+  const sel=document.getElementById('pinslot');
+  const cur=sel.value;
+  sel.innerHTML=PIN_SLOTS[layout].map(s=>
+    '<option value="'+s+'">'+s+'</option>').join('');
+  if(PIN_SLOTS[layout].includes(cur)) sel.value=cur;
+  else sel.value=PIN_DEFAULTS[layout];
+}
+function showPinPreview(){
+  const name=document.getElementById('pinfile').value;
+  const box=document.getElementById('pinprev');
+  if(!name){ box.innerHTML=''; return; }
+  box.innerHTML='<img src="/preview?name='+encodeURIComponent(name)+'" '
+    +'style="max-width:320px;max-height:240px;border-radius:8px" '
+    +'alt="preview of '+name+'"><br><span class="small">Pinned: '+name+'</span>';
+}
 async function loadRecents(){
   const r=await fetch('/recents'); const list=await r.json();
   document.getElementById('recents').innerHTML=list.map(c=>{
@@ -312,6 +405,16 @@ async function loadPool(){
       +c.name+'</option>').join('');
   if(list.some(c=>c.name===cur)) sel.value=cur;
   else { sel.value=''; showPreview(); }
+  // Rebuild the pin dropdown (excluded names are never pinnable),
+  // keeping the current pick.
+  const pin=document.getElementById('pinfile');
+  const pincur=pin.value;
+  pin.innerHTML='<option value="">(pick a pool file)</option>'
+    +list.filter(c=>c.pinnable).map(c=>
+      '<option value="'+c.name.replace(/"/g,'&quot;')+'">'
+      +c.name+'</option>').join('');
+  if(list.some(c=>c.name===pincur&&c.pinnable)) pin.value=pincur;
+  else { pin.value=''; showPinPreview(); }
 }
 function showPreview(){
   const name=document.getElementById('featured').value;
@@ -384,15 +487,33 @@ async function removeFile(name){
   loadPool();
 }
 async function start(){
-  const n=document.getElementById('chunks').value||8;
-  const feat=document.getElementById('featured').value||null;
+  const pinned=document.getElementById('usepin').checked;
+  let body;
+  if(pinned){
+    const pin=document.getElementById('pinfile').value;
+    if(!pin){
+      document.getElementById('result').textContent=
+        'Pick a pool file to pin first.';
+      return;
+    }
+    body={pinned:true,
+      layout:document.getElementById('playout').value,
+      pin:pin,
+      pin_slot:document.getElementById('pinslot').value,
+      hold:parseInt(document.getElementById('hold').value)||15,
+      duration:parseInt(document.getElementById('duration').value)||120};
+  } else {
+    const n=document.getElementById('chunks').value||8;
+    const feat=document.getElementById('featured').value||null;
+    body={chunks:parseInt(n), featured:feat};
+  }
   document.getElementById('go').disabled=true;
   document.getElementById('result').textContent='Building...';
   const log=document.getElementById('log');
   log.style.display='block'; log.textContent='';
   const r=await fetch('/build',{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({chunks:parseInt(n), featured:feat})});
+    body:JSON.stringify(body)});
   const j=await r.json(); job=j.id;
   timer=setInterval(poll,2000);
 }
@@ -525,8 +646,41 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
             data = {}
-        chunks = int(data.get("chunks", 8))
-        chunks = max(1, min(20, chunks))
+        pinned = None
+        if data.get("pinned"):
+            layout = str(data.get("layout", "triple"))
+            if layout not in PIN_SLOTS:
+                self._json({"error": "bad layout"}, 400)
+                return
+            pin = safe_pool_name(data.get("pin") or "")
+            if (not pin or pin in EXCLUDED_NAMES
+                    or not os.path.isfile(os.path.join(POOL, pin))):
+                self._json({"error": "bad pin file"}, 400)
+                return
+            pin_slot = str(data.get("pin_slot", ""))
+            if pin_slot not in PIN_SLOTS[layout]:
+                self._json({"error": "bad pin slot"}, 400)
+                return
+            try:
+                hold = int(data.get("hold", 15))
+                duration = int(data.get("duration", 120))
+            except (TypeError, ValueError):
+                self._json({"error": "bad hold/duration"}, 400)
+                return
+            if hold < 5 or hold > 60 or hold % 5 != 0:
+                self._json({"error": "hold must be 5-60s in 5s steps"},
+                           400)
+                return
+            if duration < 5 or duration > 600:
+                self._json({"error": "duration must be 5-600s"}, 400)
+                return
+            pinned = {"layout": layout, "pin": pin,
+                      "pin_slot": pin_slot, "hold": hold,
+                      "duration": duration}
+            chunks = 0
+        else:
+            chunks = int(data.get("chunks", 8))
+            chunks = max(1, min(20, chunks))
         featured = safe_pool_name(data.get("featured") or "")
         if featured and not os.path.isfile(os.path.join(POOL, featured)):
             featured = None
@@ -535,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
             jobs[job_id] = {"status": "running", "log": [], "link": None,
                             "output": None}
         t = threading.Thread(target=run_build,
-                             args=(job_id, chunks, featured),
+                             args=(job_id, chunks, featured, pinned),
                              daemon=True)
         t.start()
         self._json({"id": job_id})

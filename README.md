@@ -69,6 +69,7 @@ re-run it.
 | `--images-dir DIR` | Folder of stills | random-inputs |
 | `--output PATH` | Output filename | `random-<date>.mp4` |
 | `--seed N` | Random seed — same seed, same comp | — |
+| `--featured FILE` | a pool file guaranteed to show up in one chunk | — |
 
 ## Three ways to build
 
@@ -100,12 +101,12 @@ Example spec file (`timeline.txt`):
 
 ```
 # 3 chunks of doubles (45s), a quad, then triples with a pic each
-double sports-bra-titfuck-cumshot.mp4 titfuck-cumshots-perfect.mp4 x3
-quad cum2-gianna-cum-tits.mp4 cum2-nickey-cum-tits.mp4 cum2-huge-cumshot.mp4 cum2-pb-cumshots.mp4
-triple sports-bra-cumshot-gif.mp4 comp-butterfly-load.jpg
-triple cum2-nickey-cum-tits.mp4 comp-tablet-load.jpg
-triple cum2-huge-cumshot.mp4 comp-butterfly-load.jpg
-single titfuck-cumshots-perfect.mp4
+double clip-a.mp4 clip-b.mp4 x3
+quad clip-a.mp4 clip-b.mp4 clip-c.mp4 clip-d.mp4
+triple clip-e.mp4 center-1.jpg
+triple clip-f.mp4 center-2.jpg
+triple clip-g.mp4 center-1.jpg
+single clip-b.mp4
 ```
 
 That spec is 3+1+1+1+1+1 = 8 chunks x 15s = 120s total.
@@ -117,10 +118,10 @@ a still in the center as each side cums.
 
 ```bash
 python3 build_comp.py \
-  --left sports-bra-titfuck-cumshot.mp4 \
-  --right titfuck-cumshots-perfect.mp4 \
-  --climax sports-bra-cumshot-gif.mp4 cum2-nickey-cum-tits.mp4 cum2-huge-cumshot.mp4 \
-  --centers comp-butterfly-load.jpg comp-tablet-load.jpg \
+  --left clip-a.mp4 \
+  --right clip-b.mp4 \
+  --climax clip-c.mp4 clip-d.mp4 clip-e.mp4 \
+  --centers center-1.jpg center-2.jpg \
   --output my-comp.mp4
 ```
 
@@ -132,6 +133,33 @@ images used equals the number of climax clips (one per triple chunk).
 If you give 4 pictures but only 2 climax clips, only 2 pictures show
 up. To use them all, add more climax clips — or use a timeline spec,
 where every `triple` line names its own picture.
+
+### 3. Pinned panel (one file held for the whole comp)
+
+One file stays in one panel for the entire comp while the other panels
+keep swapping random files around it.
+
+```bash
+python3 build_comp.py random --pin center-1.jpg --duration 180
+```
+
+A pinned video loops for the whole comp; a pinned still just holds
+static (no zoom). The other panels run on their own clock: each holds
+`--hold` seconds and swaps when its own timer runs out, so the
+cuts do not all land on the same beat. A clip shorter than the hold
+plays once and swaps at its end instead of looping.
+
+| Option | What it does | Default |
+|---|---|---|
+| `--pin FILE` | the file that stays put (bare name, looked up in the pool folders) | — |
+| `--layout LAYOUT` | one layout for the whole comp | triple |
+| `--pin-slot SLOT` | which panel holds it — single: only; double: left/right; double-h: top/bottom; triple: side/center; quad: tl/tr/bl/br; corners: video/center | center (triple, corners), left (double), top (double-h), tl (quad), only (single) |
+| `--hold SECONDS` | how long each other panel holds, in 5-second steps | 15 |
+| `--duration SECONDS` | total length of the comp | 120 |
+
+`--featured` is the weaker version of the same idea: the file is
+guaranteed to show up in one chunk, then the comp is random again.
+`--featured` and `--pin` cannot be combined.
 
 ## Options
 
@@ -190,6 +218,21 @@ A 15s GIF loop's load lands ~7s in, so put it first to hit a switch.
 systemctl --user restart jellyfin
 ```
 
+## Scripts in this repo
+
+- `scripts/make_random.sh [chunks] [featured-file]` — spins a
+  random comp out of the pool folder into the output folder, then
+  triggers a library scan.
+- `scripts/jellyfin_scan.py` — pokes the library scan through
+  the Jellyfin API (it reads the API key from a copy of the Jellyfin
+  DB). Both `make_random.sh` and `comp-ui/server.py` call
+  it as `/tmp/trigger_scan.py`, so keep that copy on the box or
+  point them at the one in this repo.
+
+To keep a filename out of comps, add it to `EXCLUDED_NAMES` in
+`build_comp.py` and `comp-ui/server.py` — it is empty by
+default.
+
 ## If a build fails
 
 - `FAIL chunk ...` with an ffmpeg error: the clip it was reading is
@@ -207,7 +250,3 @@ systemctl --user restart jellyfin
   image. Make sure the filename is right — the script checks the
   folder you're in, next to the spec, then tng-vialle and random-inputs.
 
-## What stays out of the centers
-
-Personal photos of a real identifiable person never go into a comp
-as a center image. Use performer stills / porn images only.

@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """build_comp.py -- build your own comps on Debian.
 
+v14 (2026-12-06): a pinned still HOLDS static for the whole comp --
+no zoompan, no pin_zoom.mp4 pre-render. (v13 pre-rendered a pinned
+still center into a full-duration slow-zoom track; that zoom was
+never in the spec and was the bottleneck.)
+
 No usage spent on me: you swap the clips and images yourself and run it.
 
 THE IDEA: 15-SECOND CHUNKS
@@ -45,7 +50,7 @@ IMAGES AND VIDEOS ARE INTERCHANGEABLE
     - in random mode, a video picked for the center PLAYS in the
       middle (or in the corners) -- the roll decides, it could be
       three stills, three videos, or a mix
-  So you can drop a photo into a quad, or use a clip as a center.
+  So you can drop a still into a quad, or use a clip as a center.
 
 LAYOUTS (timeline spec, one chunk per line)
   single <clip>                  one clip, full screen
@@ -71,6 +76,32 @@ RANDOM (point at folders, it picks everything)
   The curated short-clip pool lives in /home/phishy/random-inputs/
   -- drop new clips and stills in there and point --clips-dir and
   --images-dir at it to spin a comp out of just that pool.
+
+PINNED PANEL (one layout, one panel pinned for the whole comp)
+  python3 build_comp.py random --layout triple --pin my-girl.mp4 \
+      --pin-slot center --hold 10 --duration 60
+  One layout for the whole comp, one panel pinned, the rest random:
+    - --layout picks the panels: single, double, double-h, triple,
+      quad, corners (default triple when --pin is given).
+    - --pin names one pool file (image or video) that stays in one
+      panel for the ENTIRE comp. A video loops for the whole comp;
+      a still holds. Names in EXCLUDED_NAMES can never be
+      pinned.
+    - --pin-slot picks which panel holds the pin: single: only;
+      double: left/right; double-h: top/bottom; triple: side/center;
+      quad: tl/tr/bl/br; corners: video/center. Defaults: center
+      (triple/corners), left (double), top (double-h), tl (quad),
+      only (single).
+    - --hold is how long each random panel holds before swapping,
+      in 5-second steps (5, 10, 15, 20, ...). A random clip longer
+      than the hold is trimmed to the hold (from a random offset);
+      a clip shorter than the hold plays once, whole, and swaps at
+      its end instead of looping to fill the time. Stills hold for
+      the hold time. Panels swap independently -- the comp is built
+      out of segments between swap times, not fixed 15s chunks.
+    - --duration is the total comp length in seconds (default 120).
+  --featured and --pin are mutually exclusive (the pin is stronger).
+  --chunks is ignored in pinned mode; --duration governs instead.
 
 EXAMPLE SPEC FILE (timeline.txt)
   # 3 chunks of doubles (45s), a quad, then triples with a pic each
@@ -139,11 +170,10 @@ JF_FFMPEG_DIR = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
-# Personal photos of a real identifiable person -- never go into a
-# comp, including a random one. (Rob added these to comp-inputs
-# 2026-12-03; they stay on disk, but the randomizer skips them.)
-EXCLUDED_NAMES = {"AB_IMG_2345.jpg", "FB_IMG_1539136100654.jpg",
-                  "FG_IMG_45345345.png"}
+# Filenames that never go into a comp, including a random one.
+# Empty by default: add bare filenames here to have the randomizer
+# skip them and refuse them as a --pin.
+EXCLUDED_NAMES = set()
 
 # layout -> (number of clip args, number of image args)
 LAYOUTS = {
@@ -250,6 +280,10 @@ class Clip:
         self.path = path
         self.name = os.path.basename(path)
         self.transpose = any(s in self.name for s in transpose)
+        # Pinned stills hold static (v14): set True on the pin Clip
+        # in cmd_random_pinned; every other still keeps the old
+        # slow-zoom center behaviour.
+        self.static_hold = False
         if os.path.splitext(path)[1].lower() in IMAGE_EXTS:
             # A still image in a video slot: it fills the whole chunk
             # as a frozen frame. No audio, no stepping through it.
@@ -297,7 +331,9 @@ class Clip:
             return ["-stream_loop", "-1",
                     "-t", str(chunk), "-i", self.path]
         args = []
-        if self.dur < chunk:
+        # Float dust (a 6.041667s clip in a 6.042s segment) must not
+        # trigger a loop -- only loop when meaningfully shorter.
+        if self.dur < chunk - 0.05:
             args += ["-stream_loop", "-1"]
         args += ["-ss", str(start), "-t", str(chunk), "-i", self.path]
         return args
@@ -326,6 +362,20 @@ def image_center_filter(chunk, rotate=False):
     )
 
 
+def static_center_filter(chunk, rotate=False):
+    """Same framing as image_center_filter at zoom=1 (full still,
+    aspect-filled to the 428x720 center panel), but static -- no
+    zoompan. For a pinned still center (v14): the still is fed
+    straight into each segment as a looped image input, so there is
+    no pre-render and segments start rendering immediately."""
+    rot = "transpose=1," if rotate else ""
+    return (
+        f"{rot}scale=428:720:force_original_aspect_ratio=increase,"
+        "crop=428:720:(iw-ow)/2:(ih-oh)/2,fps=30,"
+        "format=yuv420p,settb=AVTB"
+    )
+
+
 def audio_filter(clip, chunk):
     if clip.has_audio:
         return (f"[0:a]aresample=48000,atrim=0:{chunk},"
@@ -335,13 +385,19 @@ def audio_filter(clip, chunk):
 
 
 def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
-               rotate_center=False):
+               rotate_center=False, starts=None, center_start=None):
     """Render one chunk of `chunk` seconds. `clips` is a list of Clip
     objects in layout order; `center` is a Clip (triple/corners) or
-    None. A still center is looped with a slow zoom; a video center
-    plays, cropped to the panel."""
+    None. A still center is looped with a slow zoom -- except a
+    pinned still (center.static_hold, v14), which holds static.
+    A video center plays, cropped to the panel. `starts` (optional) is a list of
+    explicit start offsets, one per clip, used by pinned mode where
+    segments have variable lengths and panels swap at different
+    times; when omitted each clip steps through its own window as
+    before. `center_start` is the same for the center."""
     out = os.path.join(out_dir, f"seg_{n:02d}.mp4")
-    starts = [c.next_start(chunk) for c in clips]
+    if starts is None:
+        starts = [c.next_start(chunk) for c in clips]
     top = "notable" in clips[0].name.lower()
     d = chunk
 
@@ -371,12 +427,22 @@ def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
 
     elif layout == "triple":
         side = clips[0]
-        c_start = center.next_start(d) if center else 0.0
+        if center_start is not None:
+            c_start = center_start
+        else:
+            c_start = center.next_start(d) if center else 0.0
         if center.is_image:
-            # Still center: loop it with a slow zoom.
+            # Still center: loop it with a slow zoom -- unless it is
+            # the pinned still, which HOLDS static (v14). The looped
+            # image input is identical either way; only the filter
+            # differs, so there is no pre-render and no zoompan.
             center_inputs = (["-loop", "1", "-framerate", "30",
                               "-t", str(d), "-i", center.path])
-            center_fc = f"[1:v]{image_center_filter(d, rotate_center)}[m];"
+            if center.static_hold:
+                center_fc = (f"[1:v]{static_center_filter(d, rotate_center)}"
+                             f"[m];")
+            else:
+                center_fc = f"[1:v]{image_center_filter(d, rotate_center)}[m];"
         else:
             # Video center: it plays, cropped to the middle panel.
             center_inputs = center.input_args(c_start, d)
@@ -407,7 +473,10 @@ def build_unit(out_dir, n, layout, clips, center, chunk, transpose,
         # Full video with the center small in all four corners.
         # A still center is scaled and overlaid; a video center
         # plays in each corner.
-        c_start = center.next_start(d) if center else 0.0
+        if center_start is not None:
+            c_start = center_start
+        else:
+            c_start = center.next_start(d) if center else 0.0
         if center.is_image:
             center_inputs = (["-loop", "1", "-framerate", "30",
                               "-t", str(d), "-i", center.path])
@@ -578,6 +647,28 @@ def render_image_clip(image_path, out_path, chunk):
         f"img -> {os.path.basename(out_path)}")
 
 
+def render_loop_track(video_path, total, out_path):
+    """Render a video looped to `total` seconds, video + audio.
+    For a pinned video panel: it has to play continuously for the
+    whole comp, so loop it once up front instead of relying on
+    per-segment -stream_loop seeks (a loop restart would jump back
+    to the file's start, not to the segment's offset). The result
+    is a normal clip of exactly `total` seconds, so each segment
+    just seeks to its elapsed time."""
+    info = probe_video(video_path)
+    has_audio = bool(info and info[3])
+    cmd = [FFMPEG, "-y", "-v", "error",
+           "-stream_loop", "-1", "-i", video_path, "-map", "0:v"]
+    if has_audio:
+        cmd += ["-map", "0:a"]
+    cmd += ["-c:v", "libx264", "-crf", "20", "-preset", "medium",
+            "-pix_fmt", "yuv420p", "-r", "30"]
+    if has_audio:
+        cmd += ["-c:a", "aac", "-b:a", "128k"]
+    cmd += ["-t", str(total), out_path]
+    run(cmd, f"pin loop -> {os.path.basename(out_path)}")
+
+
 def build_timeline(out_abs, workdir, units, args):
     os.makedirs(workdir, exist_ok=True)
     # Normalize every center to a Clip object.
@@ -608,9 +699,16 @@ def build_timeline(out_abs, workdir, units, args):
                     img_cache[key] = rendered
                 new_clip = Clip(img_cache[key], [])
                 new_clip.transpose = c.transpose
-                # Keep the original name so --rotate still matches.
+                # Keep the pinned-static flag (a pinned GIF center
+                # holds static too, v14) and the original name.
+                new_clip.static_hold = c.static_hold
                 new_clip.name = c.name
                 u["center"] = new_clip
+                # The rendered clip is exactly this segment long and
+                # starts at 0 -- seeking into it with a pinned-mode
+                # start offset would run past its end.
+                if u.get("center_start") is not None:
+                    u["center_start"] = 0.0
             continue
         # String center (spec/synced mode).
         if os.path.splitext(c)[1].lower() == ".gif":
@@ -658,6 +756,13 @@ def build_timeline(out_abs, workdir, units, args):
                 # filename doesn't carry the --transpose substring).
                 new_clip.transpose = c.transpose
                 u["clips"][i] = new_clip
+                # The rendered clip is exactly this segment long and
+                # starts at 0 -- a still is identical at every
+                # offset, so any pinned-mode start offset for it is
+                # meaningless, and seeking into it would run past
+                # its end and kill the segment's video.
+                if u.get("starts") is not None:
+                    u["starts"][i] = 0.0
     total = 0.0
     for n, u in enumerate(units, 1):
         rotate = False
@@ -665,7 +770,9 @@ def build_timeline(out_abs, workdir, units, args):
             rotate = any(s in u["center"].name
                          for s in args.rotate)
         build_unit(workdir, n, u["layout"], u["clips"], u["center"],
-                   u["dur"], args.transpose, rotate_center=rotate)
+                   u["dur"], args.transpose, rotate_center=rotate,
+                   starts=u.get("starts"),
+                   center_start=u.get("center_start"))
         total += u["dur"]
     lst = os.path.join(workdir, "list.txt")
     with open(lst, "w") as f:
@@ -683,7 +790,7 @@ def build_timeline(out_abs, workdir, units, args):
 
 def list_files(folder, exts):
     """All files in a folder with one of these extensions, sorted.
-    Personal photos (EXCLUDED_NAMES) are skipped."""
+    Names listed in EXCLUDED_NAMES are skipped."""
     out = []
     if not os.path.isdir(folder):
         return out
@@ -705,6 +812,9 @@ def pick(pool, n):
 
 def cmd_random(args):
     """Point at folders, build a random comp of N chunks."""
+    if args.pin:
+        cmd_random_pinned(args)
+        return
     clips_dir = args.clips_dir or CLIPS_DIR
     images_dir = args.images_dir or IMAGES_DIR
     if args.seed is not None:
@@ -820,6 +930,274 @@ def cmd_random(args):
     out_abs = (os.path.abspath(out_name) if os.path.sep in out_name
                else os.path.join(clips_dir, out_name))
     workdir = os.path.splitext(out_abs)[0] + "_segments"
+    build_timeline(out_abs, workdir, units, args)
+
+
+# layout -> list of (slot name, kind) in build order. kind "clip"
+# is a clips[] entry, kind "center" is the center. Used by pinned
+# mode to name the panel the pin sits in.
+PIN_SLOTS = {
+    "single": [("only", "clip")],
+    "double": [("left", "clip"), ("right", "clip")],
+    "double-h": [("top", "clip"), ("bottom", "clip")],
+    "triple": [("side", "clip"), ("center", "center")],
+    "quad": [("tl", "clip"), ("tr", "clip"),
+             ("bl", "clip"), ("br", "clip")],
+    "corners": [("video", "clip"), ("center", "center")],
+}
+
+# Default pin slot per layout, when --pin-slot is not given.
+PIN_SLOT_DEFAULTS = {
+    "single": "only",
+    "double": "left",
+    "double-h": "top",
+    "triple": "center",
+    "quad": "tl",
+    "corners": "center",
+}
+
+
+def plan_pinned(layout, pin_idx, pin_clip, pool, hold, duration, rng,
+                clip_cache):
+    """Plan a pinned comp as a list of segment units.
+
+    `pin_clip` is the Clip for the pinned panel (a loop track for a
+    pinned video, or the still itself for a pinned still -- a center
+    still holds static, v14 -- in a clip slot or as the center).
+    `pool` is the
+    list of paths random panels draw from (pin and EXCLUDED_NAMES
+    already removed). `clip_cache` maps path -> Clip, so each pool
+    file is probed once.
+
+    Each non-pinned slot gets its own schedule of (start, path,
+    offset, play): a clip longer than the hold is trimmed to the
+    hold from a random offset; a clip shorter than the hold plays
+    once, whole, and swaps at its end; a still holds for the hold.
+    Segments are the intervals between all swap times, so panels
+    swap independently and a segment is never longer than any
+    panel's remaining play time -- which is what makes the
+    no-looping rule hold: no panel's clip is ever shorter than the
+    segment it plays in. Returns the units list (with explicit
+    `starts` / `center_start` per segment) and the event count.
+    """
+    slots = PIN_SLOTS[layout]
+    # One schedule per non-pinned slot: list of (t0, path, offset, play).
+    schedules = {}
+    for idx, (name, _kind) in enumerate(slots):
+        if idx == pin_idx:
+            continue
+        sched = []
+        t = 0.0
+        prev = None
+        while t < duration - 1e-6:
+            # Never pick the pin, the slot's previous clip, or a clip
+            # another slot is showing at this moment.
+            busy = set()
+            for other in schedules.values():
+                for (s0, p, _o, play) in other:
+                    if s0 <= t < s0 + play:
+                        busy.add(os.path.basename(p))
+            cands = [p for p in pool
+                     if os.path.basename(p) != prev
+                     and os.path.basename(p) not in busy]
+            if not cands:
+                cands = [p for p in pool
+                         if os.path.basename(p) != prev] or pool
+            # A clip shorter than ~1s would splinter the comp into
+            # tiny segments; skip those and pick again (bounded).
+            chosen = None
+            for _try in range(20):
+                p = rng.choice(cands)
+                c = clip_cache[p]
+                play = hold if c.is_image else c.dur
+                if c.is_image or play >= 1.0:
+                    chosen = p
+                    break
+            if chosen is None:
+                chosen = rng.choice(cands)
+            c = clip_cache[chosen]
+            if c.is_image:
+                offset, play = 0.0, hold
+            elif c.dur <= hold:
+                offset, play = 0.0, c.dur
+            else:
+                offset = rng.uniform(0.0, c.dur - hold)
+                play = hold
+            # Round to milliseconds HERE, at creation: segment
+            # boundaries are built from these times, and a boundary
+            # that lands even 0.0003s before a clip's true start
+            # makes the segment lookup fall back to the expiring
+            # clip (which then loops to fill the segment).
+            t = round(t, 3)
+            play = round(play, 3)
+            sched.append((t, chosen, offset, play))
+            prev = os.path.basename(chosen)
+            t = round(t + play, 3)
+        schedules[idx] = sched
+    # Segment boundaries: every swap time, plus 0 and the end.
+    events = {0.0, float(duration)}
+    for sched in schedules.values():
+        for (t0, _p, _o, play) in sched:
+            events.add(round(t0, 3))
+            events.add(round(min(duration, t0 + play), 3))
+    events = sorted(e for e in events if 0.0 <= e <= duration)
+    units = []
+    for si in range(len(events) - 1):
+        t0, t1 = events[si], events[si + 1]
+        seg = t1 - t0
+        if seg < 0.05:
+            continue
+        clips = []
+        starts = []
+        center = None
+        center_start = None
+        for idx, (_name, kind) in enumerate(slots):
+            if idx == pin_idx:
+                if kind == "center":
+                    center = pin_clip
+                    center_start = t0
+                else:
+                    clips.append(pin_clip)
+                    starts.append(t0 if not pin_clip.is_image else 0.0)
+                continue
+            sched = schedules[idx]
+            entry = None
+            for e in sched:
+                if e[0] <= t0 + 1e-6:
+                    entry = e
+                else:
+                    break
+            if entry is None:
+                entry = sched[0]
+            (_s0, path, offset, _play) = entry
+            c = clip_cache[path]
+            start = offset + (t0 - _s0)
+            if kind == "center":
+                center = c
+                center_start = start
+            else:
+                clips.append(c)
+                starts.append(start)
+        units.append({"layout": layout, "clips": clips,
+                      "center": center, "dur": seg, "line": si + 1,
+                      "starts": starts, "center_start": center_start})
+    return units, len(events) - 1
+
+
+def cmd_random_pinned(args):
+    """Pinned mode: one layout, one panel pinned for the whole comp,
+    the other panels random and swapping on their own clocks."""
+    clips_dir = args.clips_dir or CLIPS_DIR
+    images_dir = args.images_dir or IMAGES_DIR
+    if args.seed is not None:
+        random.seed(args.seed)
+    rng = random
+    layout = args.layout or "triple"
+    if layout not in LAYOUTS:
+        print(f"ERROR: --layout must be one of "
+              f"{', '.join(sorted(LAYOUTS))}, got '{layout}'",
+              file=sys.stderr)
+        sys.exit(1)
+    slots = PIN_SLOTS[layout]
+    slot_names = [s[0] for s in slots]
+    pin_slot = args.pin_slot or PIN_SLOT_DEFAULTS[layout]
+    if pin_slot not in slot_names:
+        print(f"ERROR: --pin-slot for layout '{layout}' must be one "
+              f"of {', '.join(slot_names)}, got '{pin_slot}'",
+              file=sys.stderr)
+        sys.exit(1)
+    pin_idx = slot_names.index(pin_slot)
+    hold = args.hold
+    if hold <= 0 or abs(hold % 5) > 1e-9:
+        print(f"ERROR: --hold must be a multiple of 5 seconds "
+              f"(5, 10, 15, ...), got {hold:g}", file=sys.stderr)
+        sys.exit(1)
+    duration = args.duration
+    if duration <= 0:
+        print(f"ERROR: --duration must be > 0, got {duration:g}",
+              file=sys.stderr)
+        sys.exit(1)
+    if args.featured:
+        print("ERROR: --featured and --pin are mutually exclusive "
+              "(the pin is stronger -- drop --featured)",
+              file=sys.stderr)
+        sys.exit(1)
+    pin_path = resolve(args.pin, clips_dir, other_folder=images_dir)
+    if not os.path.isfile(pin_path):
+        print(f"ERROR: pin file not found: {args.pin}", file=sys.stderr)
+        sys.exit(1)
+    if os.path.basename(pin_path) in EXCLUDED_NAMES:
+        print(f"ERROR: {os.path.basename(pin_path)} is excluded -- it "
+              f"can never be pinned", file=sys.stderr)
+        sys.exit(1)
+    videos = list_files(clips_dir, VIDEO_EXTS)
+    videos += list_files(clips_dir, IMAGE_EXTS)
+    images = list_files(images_dir, IMAGE_EXTS)
+    images += list_files(images_dir, VIDEO_EXTS)
+    by_name = {}
+    for p in videos + images:
+        by_name.setdefault(os.path.basename(p), p)
+    pool = sorted(by_name.values(),
+                  key=lambda p: os.path.basename(p))
+    pool = [p for p in pool
+            if os.path.basename(p) != os.path.basename(pin_path)]
+    if not pool:
+        print(f"ERROR: no other pool files to randomize "
+              f"(only the pin in {clips_dir} / {images_dir})",
+              file=sys.stderr)
+        sys.exit(1)
+    print(f"pinned: layout {layout}, pin "
+          f"{os.path.basename(pin_path)} -> slot {pin_slot}, "
+          f"hold {hold:g}s, total {duration:g}s, "
+          f"{len(pool)} file(s) in the random pool", flush=True)
+    out_name = args.output
+    if not out_name:
+        out_name = ("random-" + datetime.now().strftime("%Y%m%d-%H%M")
+                    + ".mp4")
+    out_abs = (os.path.abspath(out_name) if os.path.sep in out_name
+               else os.path.join(clips_dir, out_name))
+    workdir = os.path.splitext(out_abs)[0] + "_segments"
+    os.makedirs(workdir, exist_ok=True)
+    # Prepare the pinned panel once, for the whole comp.
+    pin_kind = slots[pin_idx][1]
+    pin_is_image = (os.path.splitext(pin_path)[1].lower() in IMAGE_EXTS)
+    if not pin_is_image:
+        # Pinned video: loop it to the full duration up front.
+        track = os.path.join(workdir, "pin_loop.mp4")
+        render_loop_track(pin_path, duration, track)
+        pin_clip = Clip(track, args.transpose)
+        pin_clip.name = os.path.basename(pin_path)
+    elif pin_kind == "center":
+        # Pinned still center: HOLDS static (v14). No zoompan, no
+        # pin_zoom.mp4 pre-render -- the still is fed straight into
+        # each segment as a looped image input, and build_unit
+        # renders it with the static center filter (static_hold).
+        # Segment rendering starts immediately.
+        pin_clip = Clip(pin_path, args.transpose)
+        pin_clip.static_hold = True
+    else:
+        # Pinned still in a clip slot: holds still, rendered per
+        # segment by build_timeline as usual.
+        pin_clip = Clip(pin_path, args.transpose)
+    clip_cache = {}
+    for p in pool:
+        try:
+            clip_cache[p] = Clip(p, args.transpose)
+        except ValueError as e:
+            print(f"WARNING: skipping unreadable pool file: {e}",
+                  file=sys.stderr)
+    pool = [p for p in pool if p in clip_cache]
+    units, n_events = plan_pinned(layout, pin_idx, pin_clip, pool,
+                                  hold, duration, rng, clip_cache)
+    print(f"  {len(units)} segments "
+          f"({min(u['dur'] for u in units):g}s-"
+          f"{max(u['dur'] for u in units):g}s each)", flush=True)
+    for n, u in enumerate(units, 1):
+        names = [os.path.basename(c.path) for c in u["clips"]]
+        if u["center"]:
+            names.append(os.path.basename(u["center"].path))
+        print(f"  seg {n:02d} {u['dur']:g}s: {' | '.join(names)}",
+              flush=True)
     build_timeline(out_abs, workdir, units, args)
 
 
@@ -992,6 +1370,35 @@ def main():
                                   "favored weight, not a permanent pin. "
                                   "Bare filename, looked up in the pool "
                                   "folders.")
+        rand_ap.add_argument("--layout", metavar="LAYOUT", default=None,
+                             help="pinned mode: one layout for the whole "
+                                  "comp (single/double/double-h/triple/"
+                                  "quad/corners). Default triple when "
+                                  "--pin is given.")
+        rand_ap.add_argument("--pin", metavar="FILE", default=None,
+                             help="pinned mode: one pool file (image or "
+                                  "video) that stays in one panel for the "
+                                  "whole comp. A video loops; a still "
+                                  "holds. Excluded names can never be "
+                                  "pinned.")
+        rand_ap.add_argument("--pin-slot", metavar="SLOT", default=None,
+                             help="pinned mode: which panel the pin sits "
+                                  "in (single: only; double: left/right; "
+                                  "double-h: top/bottom; triple: "
+                                  "side/center; quad: tl/tr/bl/br; "
+                                  "corners: video/center). Defaults: "
+                                  "center (triple/corners), left "
+                                  "(double), top (double-h), tl (quad), "
+                                  "only (single).")
+        rand_ap.add_argument("--hold", type=float, default=15,
+                             help="pinned mode: seconds each random "
+                                  "panel holds before swapping, in "
+                                  "5-second steps (default 15). A clip "
+                                  "shorter than the hold plays once and "
+                                  "swaps at its end instead of looping.")
+        rand_ap.add_argument("--duration", type=float, default=120,
+                             help="pinned mode: total comp length in "
+                                  "seconds (default 120).")
         rand_ap.add_argument("--transpose", action="append", metavar="SUBSTR",
                              default=[],
                              help="video sources whose filename contains "

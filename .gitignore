@@ -2,4 +2,27 @@
 *.mp4
 *_segments/
 __pycache__/
+
+# Media pools never belong in git -- the code reads them from the
+# fixed pool paths on the box (tng-vialle, random-inputs, comp-inputs).
+tng-vialle/
+random-inputs/
+comp-inputs/
+*.mkv
+*.mov
+*.avi
+*.webm
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.gif
+*.7z
+*.zip
+
+# Local run logs.
 *.log

@@ -17,14 +17,21 @@ or SSHing in.
 - **Random sources** — the pool (`/home/phishy/random-inputs/`).
   Upload clips or stills straight from the page, see what's in the
   pool, and remove files you don't want anymore. Only video/still
-  files are accepted; the three personal photos are never used by
-  the randomizer.
+  files are accepted; names listed in
+  `EXCLUDED_NAMES` are skipped.
 - **Featured (optional)** — pick one pool file (or upload one) and
   it is guaranteed to show up in that build, in one chunk — a
   favored weight for that build only, not a permanent pin. Picking
   from the pool shows a preview first (a still for images, a frame
   for videos). A video shows up as a clip, a still as a center (or
   a clip if the layout has no center slot).
+- **Pinned (optional)** — pick one pool file to hold in one panel
+  for the whole build, plus the layout, which panel holds it, how
+  long the other panels hold (`--hold`, seconds) and the total
+  length (`--duration`, seconds). A pinned video loops for the
+  whole build; a pinned still just holds static. The other panels
+  keep swapping on their own timers, so their cuts do not all land
+  together.
 
 ## Run it
 
