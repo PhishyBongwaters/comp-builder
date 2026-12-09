@@ -380,7 +380,12 @@ def audio_filter(clip, chunk):
     if clip.has_audio:
         return (f"[0:a]aresample=48000,atrim=0:{chunk},"
                 f"asetpts=PTS-STARTPTS[aout]")
-    return ("anullsrc=r=48000:cl=stereo,atrim=0:%d,"
+    # Keep the chunk's decimals here. A pinned-mode segment can be
+    # shorter than a second, and an integer trim turns that into
+    # atrim=0:0: the silence is trimmed to nothing, the aac encoder
+    # hits EOF before its first packet and fails with -22 ("Could not
+    # open encoder before EOF"), and ffmpeg writes an empty segment.
+    return ("anullsrc=r=48000:cl=stereo,atrim=0:%g,"
             "asetpts=PTS-STARTPTS[aout]" % chunk)
 
 
