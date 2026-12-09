@@ -37,6 +37,14 @@ or SSHing in.
   build can still be read after the page is closed or the service
   restarts. `GET /logs` lists them, `GET /logfile?id=<name>` returns
   one, and `/status?id=<job>` reports the log file name.
+- **Job state** — the newest 30 jobs (status, output name, Jellyfin
+  link, log file name) are mirrored to `comp-ui/jobs.json`, so a
+  restart of the service does not erase the record of a build. A job
+  that was still running when the service restarted comes back as
+  `interrupted`, with a link to the log it had already written, rather
+  than vanishing. Any `<output>_segments/` scratch that build left in
+  the media folder is deleted at startup and before the next build, so
+  half-built pieces never reach the Jellyfin library.
 
 ## Run it
 
@@ -63,4 +71,5 @@ address on port 8097).
   webp) and by basename — no path traversal.
 - Build logs go in `comp-ui/logs/` (not in git, `LOG_KEEP` files
   kept). `/logfile?id=` checks the name the same way: basename only,
-  `.log` only.
+  `.log` only. `comp-ui/jobs.json` is the job index and is not in git
+  either.

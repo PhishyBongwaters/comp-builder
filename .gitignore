@@ -32,6 +32,7 @@ comp-inputs/
 comp-ui/thumbs/
 comp-ui/spool/
 comp-ui/logs/
+comp-ui/jobs.json
 
 # Local backups taken before editing files on the box.
 presync-backup/

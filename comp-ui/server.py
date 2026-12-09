@@ -90,6 +90,52 @@ JF_UP_WAIT = 40       # seconds to wait for Jellyfin to answer after restart
 
 jobs = {}
 jobs_lock = threading.Lock()
+# Job state is mirrored to jobs.json (status, output name, link, log file
+# name) so a restart does not erase the record of a build. Only the small
+# state is saved; the full output is already in LOG_DIR.
+JOBS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "jobs.json")
+JOBS_KEEP = 30
+
+
+def save_jobs_locked():
+    """Write the newest JOBS_KEEP jobs. Caller must hold jobs_lock."""
+    try:
+        keep = dict(sorted(jobs.items(), key=lambda kv: int(kv[0]))
+                    [-JOBS_KEEP:])
+        with open(JOBS_FILE + ".tmp", "w") as f:
+            json.dump(keep, f)
+        os.replace(JOBS_FILE + ".tmp", JOBS_FILE)
+    except (OSError, ValueError):
+        pass
+
+
+def save_jobs():
+    with jobs_lock:
+        save_jobs_locked()
+
+
+def load_jobs():
+    """Restore job state after a restart. A job still marked running was
+    killed mid-build, so it is reported as interrupted instead."""
+    try:
+        with open(JOBS_FILE) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return
+    for job_id, job in saved.items():
+        if not isinstance(job, dict):
+            continue
+        if job.get("status") == "running":
+            job["status"] = "interrupted"
+            line = ("build interrupted: comp-ui was restarted while this "
+                    "build was running\n")
+            job.setdefault("log", []).append(line)
+            _log_tail(job, "INTERRUPTED: comp-ui restarted mid-build\n")
+        job["log"] = job.get("log", [])[-40:]
+        jobs[job_id] = job
+    if jobs:
+        save_jobs_locked()
 
 
 def safe_pool_name(name):
@@ -479,6 +525,32 @@ def prune_build_logs():
         pass
 
 
+def cleanup_stale_segments():
+    """A build keeps its per-segment mp4 files in <output>_segments while
+    it runs and deletes them when it finishes. A build that is killed part
+    way through leaves that scratch sitting in the media folder, where
+    Jellyfin would index every piece, so drop leftovers here. Only the
+    builder writes that name pattern, and a directory that is still being
+    written is left alone."""
+    try:
+        names = os.listdir(TNG)
+    except OSError:
+        return
+    now = time.time()
+    for name in names:
+        if not name.startswith("random-") or not name.endswith("_segments"):
+            continue
+        path = os.path.join(TNG, name)
+        try:
+            if not os.path.isdir(path):
+                continue
+            if now - os.path.getmtime(path) < 30 * 60:
+                continue
+            shutil.rmtree(path)
+        except OSError:
+            pass
+
+
 def list_build_logs(limit=20):
     """Newest first, for the /logs endpoint."""
     try:
@@ -519,6 +591,8 @@ def run_build(job_id, chunks, featured=None, pinned=None):
     lf = open_build_log(log_name)
     if lf:
         lf.write("$ %s\n" % " ".join(cmd))
+    save_jobs()
+    cleanup_stale_segments()
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -534,6 +608,7 @@ def run_build(job_id, chunks, featured=None, pinned=None):
             if lf:
                 lf.write(f"build exited {proc.returncode}\n")
             close_build_log(lf)
+            save_jobs()
             return
     except Exception as e:
         job["status"] = "failed"
@@ -541,6 +616,7 @@ def run_build(job_id, chunks, featured=None, pinned=None):
         if lf:
             lf.write(f"error: {e}\n")
         close_build_log(lf)
+        save_jobs()
         return
     if lf:
         lf.write("build finished, exit %d\n" % proc.returncode)
@@ -588,6 +664,7 @@ def run_build(job_id, chunks, featured=None, pinned=None):
             "Restart Jellyfin and rescan, or open the file in the "
             "Laptop library.\n")
         _log_tail(job, "built, but not indexed by Jellyfin yet\n")
+    save_jobs()
 
 
 def _log_tail(job, line):
@@ -785,6 +862,8 @@ border:1px solid var(--line);background:#262626;color:var(--fg)}
   <button class="big" id="go" onclick="start()">Make a random comp</button>
   <div class="result" id="result"></div>
   <div class="log" id="log" style="display:none"></div>
+  <div class="small" style="margin-top:10px">Every build is also saved as a
+text log: <a href="/logs" target="_blank">all build logs</a>.</div>
 </section>
 
 <section id="sec-pool">
@@ -1055,6 +1134,13 @@ async function poll(){
   let j;
   try{
     const r=await fetch('/status?id='+job); j=await r.json();
+    if(j.error){
+      clearInterval(timer); byid('go').disabled=false;
+      byid('result').textContent='This page lost track of the build ('
+        +j.error+'). The comp may still be built -- check the Recents '
+        'tab, or /logs for the saved build logs.';
+      loadRecents(); return;
+    }
   }catch(e){ return; }
   const log=byid('log');
   log.textContent=(j.log||[]).join('');
@@ -1063,13 +1149,18 @@ async function poll(){
   clearInterval(timer);
   byid('go').disabled=false;
   const res=byid('result');
+  const saved=j.log_file?' <a href="/logfile?id='
+    +encodeURIComponent(j.log_file)+'">saved log</a>':'';
   if(j.status==='done'&&j.link)
     res.innerHTML='Done: <a href="'+esc(j.link)+'">'+esc(j.output)+'</a>';
   else if(j.status==='done_no_link')
-    res.textContent='Built '+j.output+' but Jellyfin has not indexed it yet. '
-      +'Check the Recents tab in a minute.';
+    res.innerHTML='Built '+esc(j.output)+' but Jellyfin has not indexed it '
+      +'yet. Check the Recents tab in a minute.'+saved;
+  else if(j.status==='interrupted')
+    res.innerHTML='Build interrupted: the build server restarted while it '
+      +'was running. '+esc(j.output||'')+' may be half built. '+saved;
   else
-    res.textContent='Build failed -- see the log above.';
+    res.innerHTML='Build failed -- see the log above.'+saved;
   loadRecents();
 }
 
@@ -1348,7 +1439,8 @@ class Handler(BaseHTTPRequestHandler):
         job_id = str(int(time.time() * 1000))
         with jobs_lock:
             jobs[job_id] = {"status": "running", "log": [], "link": None,
-                            "output": None}
+                            "output": None, "log_file": None}
+            save_jobs_locked()
         t = threading.Thread(target=run_build,
                              args=(job_id, chunks, featured, pinned),
                              daemon=True)
@@ -1360,6 +1452,8 @@ if __name__ == "__main__":
     if "--make-thumbs" in sys.argv:
         make_thumbs()
         raise SystemExit(0)
+    load_jobs()
+    cleanup_stale_segments()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"comp-ui listening on :{PORT}", flush=True)
     srv.serve_forever()
