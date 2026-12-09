@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/bin/python3 /home/phishy/comp-ui/server.py --make-thumbs
 ExecStart=/usr/bin/python3 /home/phishy/comp-ui/server.py
 Restart=on-failure
 RestartSec=5
