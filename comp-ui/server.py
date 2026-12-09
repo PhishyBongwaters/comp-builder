@@ -11,11 +11,13 @@ Standard library only. Run as the phishy user on Debian.
 Port 8097. No login -- Tailscale/LAN only, not public.
 """
 import json
+import mmap
 import os
 import re
 import sqlite3
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -27,6 +29,13 @@ TNG = "/home/phishy/tng-vialle"
 POOL = "/home/phishy/random-inputs"
 DB = "/home/phishy/jellyfin-native/config/data/jellyfin.db"
 JF_URL = "http://debian.tail8977ff.ts.net:8096"
+JF_LOCAL = "http://127.0.0.1:8096"
+# Library-refresh helper: the scratch copy first, then the durable
+# one in the repo clone (/tmp is cleared on reboot).
+JF_SCAN_SCRIPTS = [
+    "/tmp/trigger_scan.py",
+    "/home/phishy/comp-builder-repo/scripts/jellyfin_scan.py",
+]
 USER_ID = "8622FEA7-EEB2-4DF5-BE61-1DE22F245845"
 # Only video/still files belong in the pool.
 ALLOWED_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".gif",
@@ -43,6 +52,18 @@ PIN_SLOTS = {
     "quad": ["tl", "tr", "bl", "br"],
     "corners": ["video", "center"],
 }
+
+# Uploads are spooled to a temp file and written one part at a time, so
+# a few hundred MB clip never sits in RAM. Above the biggest pool file.
+MAX_UPLOAD = 2 * 1024 * 1024 * 1024
+READ_CHUNK = 262144
+# Jellyfin indexing, short passes. Restarting Jellyfin is what actually
+# makes a new file show up, so do not sit and wait on a scan that is
+# never going to land.
+JF_PASSES = 12        # passes; every pass after the first starts a restart
+JF_POLLS = 3          # DB lookups per pass
+JF_GAP = 2.0          # seconds between lookups
+JF_UP_WAIT = 40       # seconds to wait for Jellyfin to answer after restart
 
 jobs = {}
 jobs_lock = threading.Lock()
@@ -74,29 +95,91 @@ def pool_files():
     return out
 
 
-def parse_multipart(body, boundary):
-    """Yield (filename, bytes) for each file part. Minimal parser:
-    split on the boundary, read Content-Disposition for the filename,
-    and take everything after the blank line up to the trailing CRLF."""
-    parts = []
+def spool_body(handler, limit=MAX_UPLOAD):
+    """Stream the request body to a temp file and return (path, bytes).
+    The caller deletes the path either way. The body counts as complete
+    only when exactly `Content-Length` bytes (or a full chunked stream)
+    arrived. Reads in chunks so the upload size does not set RSS."""
+    fd, tmp = tempfile.mkstemp(prefix="comp_ui_spool_", dir="/tmp")
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as f:
+            te = (handler.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                while True:
+                    line = handler.rfile.readline(64).strip()
+                    if not line:
+                        break
+                    try:
+                        want = int(line.split(b";")[0], 16)
+                    except ValueError:
+                        return tmp, total
+                    if want == 0:
+                        break
+                    while want > 0:
+                        chunk = handler.rfile.read(
+                            min(READ_CHUNK, want))
+                        if not chunk:
+                            return tmp, total
+                        f.write(chunk)
+                        want -= len(chunk)
+                        total += len(chunk)
+                        if total > limit:
+                            return tmp, total
+                    handler.rfile.readline(8)
+            else:
+                want = int(handler.headers.get("Content-Length", 0) or 0)
+                if want > limit:
+                    return tmp, total
+                while total < want:
+                    chunk = handler.rfile.read(
+                        min(READ_CHUNK, want - total))
+                    if not chunk:
+                        return tmp, total
+                    f.write(chunk)
+                    total += len(chunk)
+        return tmp, total
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return tmp, total
+
+
+def parse_multipart(path, boundary):
+    """Yield (filename, mm, first, last) for each file part of a
+    spooled multipart body. The spool is mmapped and callers read byte
+    ranges out of it, so a large upload is never held in RAM. Slicing a
+    mmap makes a copy and mm.read() returns bytes: nothing exports the
+    buffer, so close() cannot hit python3.13's BufferError. Only the
+    CRLF in front of the next boundary is trimmed; trimming anything
+    else corrupts binary data."""
     delim = b"--" + boundary
-    for chunk in body.split(delim):
-        if not chunk or chunk in (b"--", b"--\r\n"):
-            continue
-        if b"\r\n\r\n" not in chunk:
-            continue
-        head, data = chunk.split(b"\r\n\r\n", 1)
-        # Strip the trailing CRLF before the next boundary.
-        if data.endswith(b"\r\n"):
-            data = data[:-2]
-        if data.endswith(b"--"):
-            data = data[:-2]
-        m = re.search(rb'filename="([^"]*)"', head)
-        if not m:
-            continue
-        fname = m.group(1).decode("utf-8", "replace")
-        parts.append((fname, data))
-    return parts
+    if os.path.getsize(path) == 0:
+        return
+    with open(path, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    try:
+        pos = mm.find(delim)
+        while pos != -1:
+            start = pos + len(delim)
+            nxt = mm.find(delim, start)
+            if nxt == -1:
+                break
+            head = mm[start:start + 4096]
+            sep = head.find(b"\r\n\r\n")
+            if sep != -1:
+                m = re.search(rb'filename="([^"]*)"', head[:sep])
+                if m:
+                    first, last = start + sep + 4, nxt
+                    if last - first >= 2 and mm[last - 2:last] == b"\r\n":
+                        last -= 2
+                    yield (m.group(1).decode("utf-8", "replace"),
+                           mm, first, last)
+            pos = nxt
+    finally:
+        mm.close()
 
 
 def jf_item_id(name):
@@ -115,15 +198,51 @@ def jf_item_id(name):
         return None
 
 
-def trigger_scan():
-    subprocess.run(["python3", "/tmp/trigger_scan.py"],
+def trigger_scan(job=None):
+    script = None
+    for p in JF_SCAN_SCRIPTS:
+        if os.path.isfile(p):
+            script = p
+            break
+    if not script:
+        if job is not None:
+            job["log"].append("no library-refresh helper found\n")
+        return
+    subprocess.run(["python3", script],
                    capture_output=True, timeout=60)
 
 
-def restart_jellyfin():
+def jf_up():
+    """Is Jellyfin answering? Replaces the blind sleep after a restart."""
+    try:
+        r = subprocess.run(
+            ["curl", "-s", "-m", "3", "-o", "/dev/null", "-w",
+             "%{http_code}", JF_LOCAL + "/System/Info/Public"],
+            capture_output=True, text=True, timeout=8)
+        return r.stdout.strip() == "200"
+    except Exception:
+        return False
+
+
+def wait_jf_up(timeout=JF_UP_WAIT):
+    """Poll until Jellyfin answers, up to `timeout` seconds."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if jf_up():
+            return True
+        time.sleep(2)
+    return jf_up()
+
+
+def restart_jellyfin(job=None):
     subprocess.run(["systemctl", "--user", "restart", "jellyfin"],
                    capture_output=True, timeout=60)
-    time.sleep(25)
+    time.sleep(2)
+    up = wait_jf_up()
+    if job is not None:
+        job["log"].append("jellyfin %s\n"
+                          % ("is back up" if up else "not answering yet"))
+    return up
 
 
 def preview_thumb(name):
@@ -148,17 +267,25 @@ def preview_thumb(name):
     # Video: pull a frame at 2s, 320px wide, JPEG.
     ff = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg/ffmpeg"
     lib = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg/lib"
-    out = "/tmp/comp_ui_preview.jpg"
+    fd, out = tempfile.mkstemp(prefix="comp_ui_preview_",
+                               suffix=".jpg", dir="/tmp")
+    os.close(fd)
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = lib
     r = subprocess.run(
         [ff, "-y", "-v", "error", "-ss", "2", "-i", path,
          "-frames:v", "1", "-vf", "scale=320:-2", out],
         capture_output=True, timeout=60, env=env)
-    if r.returncode != 0 or not os.path.isfile(out):
-        return None, None
-    with open(out, "rb") as f:
-        return f.read(), "image/jpeg"
+    try:
+        if r.returncode != 0 or not os.path.isfile(out):
+            return None, None
+        with open(out, "rb") as f:
+            return f.read(), "image/jpeg"
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
 
 
 def run_build(job_id, chunks, featured=None, pinned=None):
@@ -212,17 +339,22 @@ def run_build(job_id, chunks, featured=None, pinned=None):
             job["output"] = out_name
     job["log"].append("build done, resolving Jellyfin link...\n")
     item_id = None
-    for attempt in range(3):
-        trigger_scan()
-        for _ in range(18):
+    for attempt in range(JF_PASSES):
+        if attempt:
+            job["log"].append(
+                "not indexed yet, restarting Jellyfin (pass %d)...\n"
+                % (attempt + 1))
+            restart_jellyfin(job)
+        else:
+            job["log"].append("scanning the Jellyfin library...\n")
+            trigger_scan(job)
+        for _ in range(JF_POLLS):
             item_id = jf_item_id(out_name)
             if item_id:
                 break
-            time.sleep(5)
+            time.sleep(JF_GAP)
         if item_id:
             break
-        job["log"].append("not indexed yet, restarting Jellyfin...\n")
-        restart_jellyfin()
     if item_id:
         job["link"] = (f"{JF_URL}/web/index.html#!/details?id={item_id}")
         job["status"] = "done"
@@ -281,8 +413,7 @@ li{margin:6px 0}
 </style></head>
 <body>
 <h1>Random Comp</h1>
-<p class="small">Builds a random comp from /home/phishy/random-inputs/
-(44 files) and drops it in Jellyfin.</p>
+<p class="small">Builds a random comp from the pool (count below) and drops it in Jellyfin.</p>
 <label>Chunks <input id="chunks" type="number" value="8" min="1" max="20"></label>
 <span class="small">8 chunks = 120s</span><br><br>
 <label>Featured (optional) — one pool file guaranteed to show up
@@ -466,7 +597,10 @@ async function upload(){
     if(!r.ok){msg.innerHTML='<b style="color:#f66">Upload failed: '+(j.error||r.status)+'</b>';return;}
     const saved=(j.saved||[]).map(s=>s.name);
     const total=j.pool_count;
-    let html='<b style="color:#6f6">Added to pool: '+saved.join(', ')+'</b>';
+    let html=saved.length
+      ?'<b style="color:#6f6">Added to pool: '+saved.join(', ')+'</b>'
+      :'<b style="color:#f66">The server saved none of those files.</b> '
+      +'<span class="small">Try fewer or smaller files.</span>';
     html+='<br><span class="small">Pool is now '+total+' files.</span>';
     if(j.skipped&&j.skipped.length){
       html+='<br><span style="color:#ff9">Skipped (not a video/still): '+j.skipped.join(', ')+'</span>';
@@ -546,13 +680,107 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _write_body(self, body):
+        """A browser giving up mid-response is normal, not a bug --
+        keep those tracebacks out of the journal."""
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+    def _read_json(self):
+        """A small JSON body, never more than 64 KB."""
+        try:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            return {}
+        if n <= 0 or n > 65536:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return {}
+
+    def _upload(self):
+        """multipart/form-data, streamed to a spool file first. A
+        dropped connection is reported instead of leaving a half
+        written file in the pool, and a part is only renamed into place
+        once it is fully written."""
+        ctype = self.headers.get("Content-Type", "")
+        m = re.search(r"boundary=([^;]+)", ctype)
+        if not m:
+            self._json({"error": "need multipart boundary"}, 400)
+            return
+        spool, got = spool_body(self)
+        if not got or got >= MAX_UPLOAD:
+            try:
+                os.remove(spool)
+            except OSError:
+                pass
+            if got >= MAX_UPLOAD:
+                self._json({"error": "too large (%d MB max)"
+                            % (MAX_UPLOAD // 1048576)}, 413)
+            elif got:
+                self._json({"error": "the upload did not finish -- the "
+                                     "connection dropped part way "
+                                     "through (%d MB received). Try "
+                                     "fewer or smaller files."
+                            % (got // 1048576)}, 400)
+            else:
+                self._json({"error": "empty upload"}, 400)
+            return
+        saved, skipped = [], []
+        try:
+            for fname, mm, first, last in parse_multipart(
+                    spool, m.group(1).strip().encode()):
+                name = safe_pool_name(fname)
+                if not name:
+                    skipped.append(fname)
+                    continue
+                tmp = os.path.join(POOL, name + ".part")
+                dest = os.path.join(POOL, name)
+                try:
+                    # Explicit bounded copy: read(n) on the mmap gives
+                    # bytes (no exported buffer) and the loop enforces
+                    # the exact part length.
+                    mm.seek(first)
+                    remain = last - first
+                    with open(tmp, "wb") as f:
+                        while remain > 0:
+                            buf = mm.read(min(READ_CHUNK, remain))
+                            if not buf:
+                                break
+                            f.write(buf)
+                            remain -= len(buf)
+                        if remain:
+                            raise IOError("short read from spool")
+                    os.replace(tmp, dest)
+                except Exception:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    skipped.append(fname)
+                    continue
+                saved.append({"name": name, "size": last - first})
+        finally:
+            try:
+                os.remove(spool)
+            except OSError:
+                pass
+        if not saved and not skipped:
+            self._json({"error": "no file part found in the upload"}, 400)
+            return
+        self._json({"saved": saved, "skipped": skipped,
+                    "pool_count": len(pool_files())})
+
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        self._write_body(body)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -562,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            self._write_body(body)
         elif parsed.path == "/recents":
             self._json(recent_comps())
         elif parsed.path == "/pool":
@@ -579,7 +807,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            self._write_body(data)
         elif parsed.path == "/status":
             q = urllib.parse.parse_qs(parsed.query)
             job_id = q.get("id", [None])[0]
@@ -598,33 +826,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/upload":
-            ctype = self.headers.get("Content-Type", "")
-            m = re.search(r"boundary=([^;]+)", ctype)
-            if not m:
-                self._json({"error": "need multipart boundary"}, 400)
-                return
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
-            saved, skipped = [], []
-            for fname, data in parse_multipart(
-                    body, m.group(1).strip().encode()):
-                name = safe_pool_name(fname)
-                if not name:
-                    skipped.append(fname)
-                    continue
-                dest = os.path.join(POOL, name)
-                with open(dest, "wb") as f:
-                    f.write(data)
-                saved.append({"name": name, "size": len(data)})
-            self._json({"saved": saved, "skipped": skipped,
-                        "pool_count": len(pool_files())})
+            self._upload()
             return
         if parsed.path == "/delete":
-            length = int(self.headers.get("Content-Length", 0))
-            try:
-                data = json.loads(self.rfile.read(length) or b"{}")
-            except Exception:
-                data = {}
+            data = self._read_json()
             name = safe_pool_name(data.get("name", ""))
             if not name:
                 self._json({"error": "bad name"}, 400)
@@ -641,11 +846,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        length = int(self.headers.get("Content-Length", 0))
-        try:
-            data = json.loads(self.rfile.read(length) or b"{}")
-        except Exception:
-            data = {}
+        data = self._read_json()
         pinned = None
         if data.get("pinned"):
             layout = str(data.get("layout", "triple"))
