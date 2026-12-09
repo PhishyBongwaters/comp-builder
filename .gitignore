@@ -31,6 +31,7 @@ comp-inputs/
 # derived from the local media pools, so they never belong in git.
 comp-ui/thumbs/
 comp-ui/spool/
+comp-ui/logs/
 
 # Local backups taken before editing files on the box.
 presync-backup/

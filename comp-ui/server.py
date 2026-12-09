@@ -70,6 +70,12 @@ thumb_lock = threading.Lock()
 SPOOL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "spool")
 
+# Every build's output is mirrored here so a failure can be read after
+# the fact: the in-memory job log dies with the process. Newest
+# LOG_KEEP logs are kept.
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+LOG_KEEP = 40
+
 # Uploads are spooled to a temp file and written one part at a time, so
 # a few hundred MB clip never sits in RAM. Above the biggest pool file.
 MAX_UPLOAD = 2 * 1024 * 1024 * 1024
@@ -432,6 +438,60 @@ def preview_thumb(name):
             pass
 
 
+def build_log_path(name):
+    return os.path.join(LOG_DIR, name)
+
+
+def open_build_log(name):
+    """Start a per-build log file, named <time>-<job id>.log. Returns
+    None if logging is not possible -- a build must never fail because
+    its log could not be written."""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        f = open(build_log_path(name), "w", buffering=1)
+        prune_build_logs()
+        return f
+    except OSError:
+        return None
+
+
+def close_build_log(f):
+    if f is None:
+        return
+    try:
+        f.close()
+    except OSError:
+        pass
+
+
+def prune_build_logs():
+    """Keep only the newest LOG_KEEP build logs."""
+    try:
+        names = [f for f in os.listdir(LOG_DIR) if f.endswith(".log")]
+        stale = sorted(names, key=lambda f: -os.path.getmtime(
+            build_log_path(f)))[LOG_KEEP:]
+        for f in stale:
+            try:
+                os.remove(build_log_path(f))
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def list_build_logs(limit=20):
+    """Newest first, for the /logs endpoint."""
+    try:
+        names = sorted((f for f in os.listdir(LOG_DIR) if f.endswith(".log")),
+                       key=lambda f: -os.path.getmtime(build_log_path(f)))
+        return [{"name": f,
+                 "size": os.path.getsize(build_log_path(f)),
+                 "mtime": os.path.getmtime(build_log_path(f))}
+                for f in names[:limit]]
+    except OSError:
+        return []
+
+
 def run_build(job_id, chunks, featured=None, pinned=None):
     """Build one random comp, then resolve its Jellyfin link.
     `pinned` is a dict {layout, pin, pin_slot, hold, duration} for
@@ -454,21 +514,38 @@ def run_build(job_id, chunks, featured=None, pinned=None):
             cmd.append(featured)
     job["log"].append(f"$ {' '.join(cmd)}\n")
     job["output"] = out_name
+    log_name = "%s-%s.log" % (time.strftime("%Y%m%d-%H%M"), job_id)
+    job["log_file"] = log_name
+    lf = open_build_log(log_name)
+    if lf:
+        lf.write("$ %s\n" % " ".join(cmd))
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1)
         for line in proc.stdout:
             job["log"].append(line)
+            if lf:
+                lf.write(line)
         proc.wait()
         if proc.returncode != 0:
             job["status"] = "failed"
             job["log"].append(f"build exited {proc.returncode}\n")
+            if lf:
+                lf.write(f"build exited {proc.returncode}\n")
+            close_build_log(lf)
             return
     except Exception as e:
         job["status"] = "failed"
         job["log"].append(f"error: {e}\n")
+        if lf:
+            lf.write(f"error: {e}\n")
+        close_build_log(lf)
         return
+    if lf:
+        lf.write("build finished, exit %d\n" % proc.returncode)
+        close_build_log(lf)
+        lf = None
     # Build done. Find the file, then its Jellyfin Id.
     path = os.path.join(TNG, out_name)
     if not os.path.isfile(path):
@@ -503,12 +580,26 @@ def run_build(job_id, chunks, featured=None, pinned=None):
         job["link"] = (f"{JF_URL}/web/index.html#!/details?id={item_id}")
         job["status"] = "done"
         job["log"].append(f"link: {job['link']}\n")
+        _log_tail(job, "link: %s\n" % job["link"])
     else:
         job["status"] = "done_no_link"
         job["log"].append(
             "built, but Jellyfin hasn't indexed it yet. "
             "Restart Jellyfin and rescan, or open the file in the "
             "Laptop library.\n")
+        _log_tail(job, "built, but not indexed by Jellyfin yet\n")
+
+
+def _log_tail(job, line):
+    """Append a post-build line to the job's log file, if it has one."""
+    name = job.get("log_file")
+    if not name:
+        return
+    try:
+        with open(build_log_path(name), "a") as f:
+            f.write(line)
+    except OSError:
+        pass
 
 
 def recent_comps():
@@ -1172,7 +1263,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({"status": job["status"], "log": job["log"],
                         "link": job.get("link"),
-                        "output": job.get("output")})
+                        "output": job.get("output"),
+                        "log_file": job.get("log_file")})
+        elif parsed.path == "/logs":
+            self._json(list_build_logs())
+        elif parsed.path == "/logfile":
+            q = urllib.parse.parse_qs(parsed.query)
+            name = q.get("id", [""])[0]
+            if not name.endswith(".log") or os.path.basename(name) != name:
+                self._json({"error": "bad name"}, 400)
+                return
+            try:
+                with open(build_log_path(name), encoding="utf-8",
+                          errors="replace") as f:
+                    self._json({"name": name, "text": f.read()})
+            except OSError:
+                self._json({"error": "no such log"}, 404)
         else:
             self._empty()
 

@@ -32,6 +32,11 @@ or SSHing in.
   whole build; a pinned still just holds static. The other panels
   keep swapping on their own timers, so their cuts do not all land
   together.
+- **Build logs** — every build's full output is also written to
+  `comp-ui/logs/<time>-<job id>.log` (newest 40 kept), so a failed
+  build can still be read after the page is closed or the service
+  restarts. `GET /logs` lists them, `GET /logfile?id=<name>` returns
+  one, and `/status?id=<job>` reports the log file name.
 
 ## Run it
 
@@ -56,3 +61,6 @@ address on port 8097).
 - It runs as your user, so it can only touch files you own.
 - Uploads are capped by file type (mp4/mov/mkv/webm/gif/jpg/png/
   webp) and by basename — no path traversal.
+- Build logs go in `comp-ui/logs/` (not in git, `LOG_KEEP` files
+  kept). `/logfile?id=` checks the name the same way: basename only,
+  `.log` only.
