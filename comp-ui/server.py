@@ -10,6 +10,7 @@ known fix for the indexing stall) and retries.
 Standard library only. Run as the phishy user on Debian.
 Port 8097. No login -- Tailscale/LAN only, not public.
 """
+import hashlib
 import json
 import mmap
 import os
@@ -17,6 +18,7 @@ import re
 import sqlite3
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -52,6 +54,21 @@ PIN_SLOTS = {
     "quad": ["tl", "tr", "bl", "br"],
     "corners": ["video", "center"],
 }
+
+# Thumbnail cache: one JPEG frame per pool file and per recent comp, in
+# comp-ui/thumbs/, keyed by name+mtime+size so a replaced file gets a
+# new frame. Not in git; --make-thumbs fills it ahead of time.
+THUMB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "thumbs")
+GRID_W = 320
+FFMPEG = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg/ffmpeg"
+FFMPEG_LIB = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg/lib"
+thumb_lock = threading.Lock()
+# /tmp is tmpfs here, so the upload spool lives on the real disk: a
+# 2 GiB cap in RAM would be a problem, on disk it is not. Same
+# filesystem as POOL, and never listed by pool_files().
+SPOOL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "spool")
 
 # Uploads are spooled to a temp file and written one part at a time, so
 # a few hundred MB clip never sits in RAM. Above the biggest pool file.
@@ -100,7 +117,14 @@ def spool_body(handler, limit=MAX_UPLOAD):
     The caller deletes the path either way. The body counts as complete
     only when exactly `Content-Length` bytes (or a full chunked stream)
     arrived. Reads in chunks so the upload size does not set RSS."""
-    fd, tmp = tempfile.mkstemp(prefix="comp_ui_spool_", dir="/tmp")
+    # /tmp on this box is tmpfs, so a spool there is a RAM copy of the
+    # upload: 2 GiB of headroom turns into an OOM. Spool on the disk
+    # instead, in a folder pool_files() never lists.
+    try:
+        os.makedirs(SPOOL_DIR, exist_ok=True)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix="comp_ui_spool_", dir=SPOOL_DIR)
     total = 0
     try:
         with os.fdopen(fd, "wb") as f:
@@ -243,6 +267,126 @@ def restart_jellyfin(job=None):
         job["log"].append("jellyfin %s\n"
                           % ("is back up" if up else "not answering yet"))
     return up
+
+
+# Only the comps this box built.
+OUT_RE = re.compile(r"random-[0-9]{8}-[0-9]{4}\.mp4$")
+
+
+def safe_out_name(name):
+    base = os.path.basename(name or "")
+    return base if OUT_RE.match(base) else None
+
+
+def thumb_get(base, name, width=GRID_W):
+    """Cached JPEG frame for one pool file or recent comp, or None when
+    no frame can be pulled. The key covers mtime and size, so a new or
+    resized file gets a new frame. Frames are made one at a time: each
+    one is an ffmpeg run and a grid asks for dozens at once."""
+    safe = safe_pool_name(name) if base == POOL else safe_out_name(name)
+    if not safe:
+        return None
+    path = os.path.join(base, safe)
+    if not os.path.isfile(path):
+        return None
+    try:
+        st = os.stat(path)
+        key = "%s|%s|%d|%d|%d" % (os.path.basename(base), safe,
+                                  st.st_mtime_ns, st.st_size, width)
+        dst = os.path.join(THUMB_DIR,
+                           hashlib.sha1(key.encode()).hexdigest() + ".jpg")
+    except OSError:
+        return None
+    if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+        return dst
+    try:
+        os.makedirs(THUMB_DIR, exist_ok=True)
+    except OSError:
+        return None
+    # Temp file in the cache folder, never /tmp: /tmp is tmpfs here and
+    # os.replace does not cross filesystems. The name does not look like
+    # a cache entry, so --make-thumbs pruning leaves it alone.
+    fd, tmp = tempfile.mkstemp(prefix=".part-", suffix=".jpg",
+                               dir=THUMB_DIR)
+    os.close(fd)
+    try:
+        with thumb_lock:
+            if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                return dst
+            env = dict(os.environ)
+            env["LD_LIBRARY_PATH"] = FFMPEG_LIB
+            cmd = [FFMPEG, "-y", "-v", "error"]
+            # Stills and GIFs already start on a usable frame.
+            if os.path.splitext(safe)[1].lower() in (".mp4", ".mov",
+                                                     ".mkv", ".webm"):
+                cmd += ["-ss", "2"]
+            cmd += ["-i", path, "-frames:v", "1",
+                    "-vf", "scale=%d:-2" % width, tmp]
+            r = subprocess.run(cmd, capture_output=True, timeout=60,
+                               env=env)
+            if (r.returncode != 0 or not os.path.isfile(tmp)
+                    or os.path.getsize(tmp) == 0):
+                return None
+            os.replace(tmp, dst)
+    except Exception:
+        return None
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return dst
+
+
+def make_thumbs():
+    """--make-thumbs: pull every frame once so the first page load is
+    quick, then drop cached frames for files that are gone. Safe to
+    re-run; frames that already exist are kept."""
+    os.makedirs(THUMB_DIR, exist_ok=True)
+    live = set()
+    have = miss = 0
+    for base in (POOL, TNG):
+        for f in sorted(os.listdir(base)):
+            p = os.path.join(base, f)
+            if not os.path.isfile(p):
+                continue
+            # Only the comps this page built, not other clips.
+            if base == TNG and not safe_out_name(f):
+                continue
+            path = thumb_get(base, f)
+            if path:
+                live.add(os.path.basename(path))
+                have += 1
+            else:
+                miss += 1
+                print("no frame: %s" % f, flush=True)
+    # A frame is keyed to the file it came from, so deleting or replacing
+    # a file leaves its frame behind. Clear those out, but leave any
+    # in-flight ".part-" temp alone.
+    gone = 0
+    try:
+        for f in os.listdir(THUMB_DIR):
+            if f.startswith(".part-"):
+                continue
+            if f.endswith(".jpg") and f not in live:
+                os.remove(os.path.join(THUMB_DIR, f))
+                gone += 1
+    except OSError:
+        pass
+    # A crash mid-upload can leave a spool file behind; in normal use
+    # they never live longer than the request.
+    swept = 0
+    try:
+        for f in os.listdir(SPOOL_DIR):
+            p = os.path.join(SPOOL_DIR, f)
+            if time.time() - os.path.getmtime(p) > 21600:
+                os.remove(p)
+                swept += 1
+    except OSError:
+        pass
+    print("thumbs ready: %d in %s (%d files gave no frame, %d stale "
+          "frames removed, %d old spool files cleared)"
+          % (have, THUMB_DIR, miss, gone, swept), flush=True)
 
 
 def preview_thumb(name):
@@ -390,295 +534,487 @@ def recent_comps():
     return out
 
 
-PAGE = """<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport"
-content="width=device-width, initial-scale=1">
+PAGE = r"""<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Random Comp</title>
 <style>
-body{font-family:system-ui,sans-serif;background:#111;color:#eee;
-max-width:640px;margin:0 auto;padding:20px}
-h1{font-size:22px}
-button{font-size:18px;padding:12px 24px;background:#7b2ff7;color:#fff;
-border:0;border-radius:8px;cursor:pointer}
-button:disabled{opacity:.5}
-input{font-size:16px;padding:8px;width:70px;border-radius:6px;
-border:1px solid #555;background:#222;color:#eee}
-#log{background:#000;color:#0f0;padding:12px;border-radius:8px;
-white-space:pre-wrap;font-family:monospace;font-size:13px;
-max-height:300px;overflow:auto;margin-top:16px}
+:root{--bg:#111;--fg:#eee;--mut:#9a9a9a;--line:#333;--acc:#7b2ff7;
+--ok:#7f7;--warn:#ff9;--bad:#f77}
+*{box-sizing:border-box}
+body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);
+margin:0 auto;padding:10px 12px 40px;max-width:1100px;
+-webkit-text-size-adjust:100%}
+h1{font-size:20px;margin:4px 0 10px}
+.small{color:var(--mut);font-size:13px}
+.tabs{display:flex;gap:6px;position:sticky;top:0;z-index:9;background:var(--bg);
+padding:6px 0 8px;border-bottom:1px solid var(--line)}
+.tabs button{flex:1;font-size:16px;min-height:46px;padding:10px 6px;
+background:#1c1c1c;color:var(--fg);border:1px solid var(--line);border-radius:10px}
+.tabs button.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+section{display:none;padding-top:12px}
+section.on{display:block}
+.seg{display:flex;gap:6px;margin-bottom:12px}
+.seg button{flex:1;min-height:46px;font-size:15px;background:#1c1c1c;color:var(--fg);
+border:1px solid var(--line);border-radius:10px}
+.seg button.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0}
+.lbl{min-width:74px;font-size:15px;color:var(--mut)}
+.stepper{display:flex;align-items:center;gap:8px}
+.stepper button{width:52px;height:48px;font-size:24px;background:#222;color:var(--fg);
+border:1px solid var(--line);border-radius:10px}
+input,select{font-size:16px;padding:10px;min-height:46px;border-radius:8px;
+border:1px solid var(--line);background:#222;color:var(--fg)}
+input[type=number]{width:78px;text-align:center}
+select{max-width:100%}
+button.big{width:100%;min-height:52px;font-size:19px;background:var(--acc);color:#fff;
+border:0;border-radius:12px;margin-top:14px}
+button.big:disabled{opacity:.45}
+button.ghost{min-height:46px;padding:10px 16px;font-size:16px;background:#222;
+color:var(--fg);border:1px solid var(--line);border-radius:10px}
+.pick{display:flex;align-items:center;gap:8px;min-height:52px}
+.pick img{width:86px;height:54px;object-fit:cover;border-radius:8px;
+border:2px solid var(--acc);background:#000}
+.pick .none{color:var(--mut);font-size:14px}
+.log{background:#000;color:#0f0;padding:12px;border-radius:10px;white-space:pre-wrap;
+font-family:monospace;font-size:12px;max-height:320px;overflow:auto;margin-top:14px}
+.result{margin-top:12px;font-size:16px}
 a{color:#8ab4ff}
-ul{padding-left:20px}
-li{margin:6px 0}
-.small{color:#999;font-size:13px}
+.poolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.poolbar input[type=file]{flex:1 1 240px;font-size:14px;padding:8px}
+.msg{margin-top:10px;font-size:15px;line-height:1.5}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));
+gap:10px;margin-top:12px}
+.cell{background:#1a1a1a;border:2px solid var(--line);border-radius:10px;
+padding:0;overflow:hidden;text-align:left;color:inherit}
+.cell img{display:block;width:100%;height:88px;object-fit:cover;background:#000}
+.cell .ph{display:block;width:100%;height:88px;background:#000}
+.cell .nm{display:block;font-size:11px;padding:4px 6px 6px;color:var(--mut);
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell.sel{border-color:var(--acc)}
+.cell.sel .nm{color:var(--fg)}
+.list{margin-top:12px;display:flex;flex-direction:column;gap:10px}
+.item{display:flex;gap:10px;align-items:center;background:#1a1a1a;
+border:1px solid var(--line);border-radius:10px;padding:8px}
+.item img{width:120px;height:72px;object-fit:cover;border-radius:8px;background:#000}
+.sheet{position:fixed;left:0;right:0;bottom:0;z-index:20;background:#181818;
+border-top:1px solid var(--line);padding:12px 12px calc(12px + env(safe-area-inset-bottom));
+box-shadow:0 -8px 24px #0009}
+.sheethead{display:flex;gap:10px;align-items:center;margin-bottom:10px}
+.sheethead img{width:96px;height:60px;object-fit:cover;border-radius:8px;background:#000}
+.sheetacts{display:flex;gap:8px;flex-wrap:wrap}
+.sheetacts button{flex:1 1 130px;min-height:50px;font-size:16px;border-radius:12px;
+border:1px solid var(--line);background:#262626;color:var(--fg)}
+.sheetacts button.bad{background:#3a1414;border-color:#5a2020;color:var(--bad)}
+@media (orientation:landscape){
+ .grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+ .cell img,.cell .ph{height:112px}
+ .tabs{position:static}
+}
 </style></head>
 <body>
 <h1>Random Comp</h1>
-<p class="small">Builds a random comp from the pool (count below) and drops it in Jellyfin.</p>
-<label>Chunks <input id="chunks" type="number" value="8" min="1" max="20"></label>
-<span class="small">8 chunks = 120s</span><br><br>
-<label>Featured (optional) — one pool file guaranteed to show up
-in this build, a favored weight, not a pin:</label><br>
-<select id="featured" onchange="showPreview()" style="font-size:15px;
-padding:8px;max-width:100%;background:#222;color:#eee;border:1px solid #555;
-border-radius:6px">
-<option value="">(none — fully random)</option>
-</select>
-<div id="featprev" style="margin-top:8px"></div>
-<span class="small">or upload one to feature:</span>
-<input type="file" id="featfile" accept="video/*,image/*,.gif"
-onchange="uploadFeatured()" style="margin-top:4px"><br><br>
-<hr style="border-color:#333">
-<label><input type="checkbox" id="usepin" onchange="togglePin()"
-style="width:auto"> Pin one panel</label>
-<span class="small"> — one layout, one panel pinned for the whole
-comp, the rest random and swapping on their own clocks.</span>
-<div id="pinbox" style="display:none;margin-top:8px">
-<label>Layout
-<select id="playout" onchange="updatePinSlots()" style="font-size:15px;
-padding:8px;background:#222;color:#eee;border:1px solid #555;
-border-radius:6px">
-<option value="triple" selected>triple</option>
-<option value="double">double</option>
-<option value="quad">quad</option>
-<option value="corners">corners</option>
-<option value="double-h">double-h</option>
-<option value="single">single</option>
-</select></label><br><br>
-<label>Pin — one pool file, stays in its panel the whole comp
-(a video loops, a still holds):</label><br>
-<select id="pinfile" onchange="showPinPreview()" style="font-size:15px;
-padding:8px;max-width:100%;background:#222;color:#eee;border:1px solid #555;
-border-radius:6px">
-<option value="">(pick a pool file)</option>
-</select>
-<div id="pinprev" style="margin-top:8px"></div>
-<label>Pin slot
-<select id="pinslot" style="font-size:15px;padding:8px;
-background:#222;color:#eee;border:1px solid #555;border-radius:6px">
-</select></label>
-<span class="small">which panel the pin sits in</span><br><br>
-<label>Hold <input id="hold" type="number" value="15" min="5" max="60"
-step="5"></label>
-<span class="small">seconds each random panel holds before swapping
-(5s steps). A clip shorter than the hold plays once and swaps at
-its end — nothing loops to fill the time.</span><br><br>
-<label>Total <input id="duration" type="number" value="120" min="5"
-max="600" step="5"></label>
-<span class="small">seconds, whole comp</span><br>
-</div><br>
-<button id="go" onclick="start()">Make a random comp</button>
-<div id="result" style="margin-top:16px"></div>
-<div id="log" style="display:none"></div>
-<h2 style="font-size:16px;margin-top:28px">Recent randoms</h2>
-<ul id="recents"></ul>
-<h2 style="font-size:16px;margin-top:28px">Random sources
-<span class="small" id="poolcount"></span></h2>
-<p class="small">Files in /home/phishy/random-inputs/ — this is the pool
-the randomizer picks from. Add clips or stills.</p>
-<input type="file" id="files" multiple
-accept="video/*,image/*,.gif" style="margin-bottom:8px"><br>
-<button id="up" onclick="upload()">Add to pool</button>
-<div id="upmsg" style="margin-top:10px;font-size:15px"></div>
-<ul id="pool"></ul>
+
+<div class="tabs">
+  <button id="tab-build" class="on" onclick="show('build')">Build</button>
+  <button id="tab-pool" onclick="show('pool')">Pool <span id="poolcount"></span></button>
+  <button id="tab-recents" onclick="show('recents')">Recents</button>
+</div>
+
+<section id="sec-build" class="on">
+  <div class="seg">
+    <button id="mode-random" class="on" onclick="setMode('random')">Random mix</button>
+    <button id="mode-pin" onclick="setMode('pin')">Pin one panel</button>
+  </div>
+
+  <div id="randomrows">
+    <div class="row">
+      <span class="lbl">Chunks</span>
+      <div class="stepper">
+        <button type="button" onclick="step('chunks',-1)">&minus;</button>
+        <input id="chunks" type="number" value="8" min="1" max="20" inputmode="numeric"
+ onchange="clamp('chunks',1,20)">
+        <button type="button" onclick="step('chunks',1)">+</button>
+      </div>
+      <span class="small" id="chunkinfo"></span>
+    </div>
+  </div>
+
+  <div class="row">
+    <span class="lbl">Featured</span>
+    <div class="pick" id="featpick"></div>
+    <span class="small">one pool file weighted into this mix</span>
+  </div>
+
+  <div id="pinrows" style="display:none">
+    <div class="row">
+      <span class="lbl">Layout</span>
+      <select id="playout" onchange="fillSlots()">
+        <option value="triple" selected>triple</option>
+        <option value="double">double</option>
+        <option value="quad">quad</option>
+        <option value="corners">corners</option>
+        <option value="double-h">double-h</option>
+        <option value="single">single</option>
+      </select>
+    </div>
+    <div class="row">
+      <span class="lbl">Pin slot</span>
+      <select id="pinslot"></select>
+      <span class="small">which panel the pin holds for the whole comp</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Hold</span>
+      <div class="stepper">
+        <button type="button" onclick="step('hold',-5)">&minus;</button>
+        <input id="hold" type="number" value="15" min="5" max="60" step="5" inputmode="numeric"
+ onchange="clamp('hold',5,60)">
+        <button type="button" onclick="step('hold',5)">+</button>
+      </div>
+      <span class="small">seconds each random panel holds</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Total</span>
+      <div class="stepper">
+        <button type="button" onclick="step('duration',-5)">&minus;</button>
+        <input id="duration" type="number" value="120" min="5" max="600" step="5"
+ inputmode="numeric" onchange="clamp('duration',5,600)">
+        <button type="button" onclick="step('duration',5)">+</button>
+      </div>
+      <span class="small">seconds, whole comp</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Pin</span>
+      <div class="pick" id="pinpick"></div>
+      <span class="small">required &mdash; pick it from the Pool tab</span>
+    </div>
+  </div>
+
+  <button class="big" id="go" onclick="start()">Make a random comp</button>
+  <div class="result" id="result"></div>
+  <div class="log" id="log" style="display:none"></div>
+</section>
+
+<section id="sec-pool">
+  <div class="poolbar">
+    <input type="file" id="files" multiple accept="video/*,image/*,.gif">
+    <button class="ghost" id="up" onclick="upload()">Add to pool</button>
+  </div>
+  <div class="msg" id="upmsg"></div>
+  <div class="small" style="margin-top:8px">Tap a file for actions.
+Thumbnails are made once and cached.</div>
+  <div class="grid" id="grid"></div>
+</section>
+
+<section id="sec-recents">
+  <div class="small">Newest comps in <code>tng-vialle/</code>. The link
+opens the item in Jellyfin.</div>
+  <div class="list" id="recents"></div>
+</section>
+
+<div class="sheet" id="sheet" style="display:none">
+  <div class="sheethead">
+    <img id="sheetimg" alt="">
+    <div>
+      <div id="sheetname"></div>
+      <div class="small" id="sheetmeta"></div>
+    </div>
+  </div>
+  <div class="sheetacts">
+    <button type="button" onclick="useAs('feat')">Feature it</button>
+    <button type="button" onclick="useAs('pin')">Pin it</button>
+    <button type="button" class="bad" onclick="removeSel()">Remove</button>
+    <button type="button" onclick="closeSheet()">Close</button>
+  </div>
+</div>
+
 <script>
-let job=null, timer=null;
+let pool=[], feat=null, pin=null, mode='random', sel=null, job=null, timer=null;
 const PIN_SLOTS={single:['only'],double:['left','right'],
   'double-h':['top','bottom'],triple:['side','center'],
   quad:['tl','tr','bl','br'],corners:['video','center']};
 const PIN_DEFAULTS={single:'only',double:'left','double-h':'top',
   triple:'center',quad:'tl',corners:'center'};
-function togglePin(){
-  const on=document.getElementById('usepin').checked;
-  document.getElementById('pinbox').style.display=on?'block':'none';
-  document.getElementById('chunks').disabled=on;
-  if(on) updatePinSlots();
+
+function esc(s){
+  return String(s).replace(/[&<>"']/g,c=>(
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-function updatePinSlots(){
-  const layout=document.getElementById('playout').value;
-  const sel=document.getElementById('pinslot');
-  const cur=sel.value;
-  sel.innerHTML=PIN_SLOTS[layout].map(s=>
-    '<option value="'+s+'">'+s+'</option>').join('');
-  if(PIN_SLOTS[layout].includes(cur)) sel.value=cur;
-  else sel.value=PIN_DEFAULTS[layout];
-}
-function showPinPreview(){
-  const name=document.getElementById('pinfile').value;
-  const box=document.getElementById('pinprev');
-  if(!name){ box.innerHTML=''; return; }
-  box.innerHTML='<img src="/preview?name='+encodeURIComponent(name)+'" '
-    +'style="max-width:320px;max-height:240px;border-radius:8px" '
-    +'alt="preview of '+name+'"><br><span class="small">Pinned: '+name+'</span>';
-}
-async function loadRecents(){
-  const r=await fetch('/recents'); const list=await r.json();
-  document.getElementById('recents').innerHTML=list.map(c=>{
-    const mb=(c.size/1048576).toFixed(1);
-    const d=new Date(c.mtime*1000).toLocaleString();
-    return '<li>'+(c.link?'<a href="'+c.link+'">'+c.name+'</a>':c.name)
-      +' <span class="small">'+mb+' MB &middot; '+d+'</span></li>';
-  }).join('')||'<li class="small">none yet</li>';
-}
-async function loadPool(){
-  const r=await fetch('/pool'); const list=await r.json();
-  document.getElementById('poolcount').textContent='('+list.length+' files)';
-  document.getElementById('pool').innerHTML=list.map(c=>{
-    const mb=(c.size/1048576).toFixed(1);
-    return '<li>'+c.name+' <span class="small">'+mb+' MB</span> '
-      +'<button class="rm" data-name="'+encodeURIComponent(c.name)+'" '
-      +'style="font-size:12px;padding:2px 8px">remove</button></li>';
-  }).join('')||'<li class="small">pool is empty</li>';
-  // Rebuild the featured dropdown, keeping the current pick.
-  const sel=document.getElementById('featured');
-  const cur=sel.value;
-  sel.innerHTML='<option value="">(none — fully random)</option>'
-    +list.map(c=>'<option value="'+c.name.replace(/"/g,'&quot;')+'">'
-      +c.name+'</option>').join('');
-  if(list.some(c=>c.name===cur)) sel.value=cur;
-  else { sel.value=''; showPreview(); }
-  // Rebuild the pin dropdown (excluded names are never pinnable),
-  // keeping the current pick.
-  const pin=document.getElementById('pinfile');
-  const pincur=pin.value;
-  pin.innerHTML='<option value="">(pick a pool file)</option>'
-    +list.filter(c=>c.pinnable).map(c=>
-      '<option value="'+c.name.replace(/"/g,'&quot;')+'">'
-      +c.name+'</option>').join('');
-  if(list.some(c=>c.name===pincur&&c.pinnable)) pin.value=pincur;
-  else { pin.value=''; showPinPreview(); }
-}
-function showPreview(){
-  const name=document.getElementById('featured').value;
-  const box=document.getElementById('featprev');
-  if(!name){ box.innerHTML=''; return; }
-  box.innerHTML='<img src="/preview?name='+encodeURIComponent(name)+'" '
-    +'style="max-width:320px;max-height:240px;border-radius:8px" '
-    +'alt="preview of '+name+'"><br><span class="small">Featuring: '+name+'</span>';
-}
-async function uploadFeatured(){
-  const inp=document.getElementById('featfile');
-  if(!inp.files.length) return;
-  const f=inp.files[0];
-  const fd=new FormData();
-  fd.append('file',f);
-  const msg=document.getElementById('upmsg');
-  const r=await fetch('/upload',{method:'POST',body:fd});
-  const j=await r.json();
-  if(r.ok && j.saved && j.saved.length){
-    await loadPool();
-    document.getElementById('featured').value=j.saved[0].name;
-    showPreview();
-    msg.innerHTML='<b style="color:#6f6">Uploaded and set as featured: '
-      +j.saved[0].name+'</b>';
-  } else {
-    msg.innerHTML='<b style="color:#f66">Upload failed: '
-      +(j.error||'not a video/still')+'</b>';
+function mb(b){return (b/1048576).toFixed(1)+' MB';}
+function byid(id){return document.getElementById(id);}
+function thumb(name){return '/thumb?name='+encodeURIComponent(name);}
+
+function show(which){
+  for(const t of ['build','pool','recents']){
+    byid('sec-'+t).classList.toggle('on',t===which);
+    byid('tab-'+t).classList.toggle('on',t===which);
   }
-  inp.value='';
+  closeSheet();
+  if(which==='recents') loadRecents();
 }
-document.getElementById('pool').addEventListener('click',e=>{
-  const b=e.target.closest('button.rm');
+function setMode(m){
+  mode=m;
+  byid('mode-random').classList.toggle('on',m==='random');
+  byid('mode-pin').classList.toggle('on',m==='pin');
+  byid('pinrows').style.display=m==='pin'?'block':'none';
+  byid('randomrows').style.display=m==='random'?'block':'none';
+  if(m==='pin') fillSlots();
+  if(m==='pin'&&!pin)
+    byid('result').textContent='Pick the pin file in the Pool tab first.';
+}
+function step(id,d){
+  const el=byid(id);
+  let v=(parseInt(el.value,10)||0)+d;
+  el.value=Math.max(+el.min,Math.min(+el.max,v));
+  info();
+}
+function clamp(id,lo,hi){
+  const el=byid(id);
+  let v=parseInt(el.value,10);
+  if(isNaN(v)) v=lo;
+  el.value=Math.max(lo,Math.min(hi,v));
+  info();
+}
+function info(){
+  byid('chunkinfo').textContent=byid('chunks').value+' chunks = '
+    +(byid('chunks').value*15)+'s';
+}
+function fillSlots(){
+  const layout=byid('playout').value, selEl=byid('pinslot'), cur=selEl.value;
+  selEl.innerHTML=PIN_SLOTS[layout].map(s=>'<option value="'+s+'">'+s+'</option>')
+    .join('');
+  if(PIN_SLOTS[layout].includes(cur)) selEl.value=cur;
+  else selEl.value=PIN_DEFAULTS[layout];
+}
+
+async function loadPool(){
+  try{
+    const r=await fetch('/pool');
+    pool=await r.json();
+  }catch(e){ pool=[]; }
+  byid('poolcount').textContent='('+pool.length+')';
+  renderGrid(); renderPicks();
+}
+function renderGrid(){
+  byid('grid').innerHTML=pool.map(c=>
+    '<button type="button" class="cell'+(sel===c.name?' sel':'')
+    +'" data-name="'+esc(c.name)+'">'
+    +'<img loading="lazy" decoding="async" src="'+thumb(c.name)+'" alt="">'
+    +'<span class="nm">'+esc(c.name)+'</span></button>'
+  ).join('')||'<div class="small">pool is empty &mdash; add clips or stills above</div>';
+}
+function renderPicks(){
+  const f=pool.find(c=>c.name===feat);
+  byid('featpick').innerHTML=f
+    ?'<img src="'+thumb(f.name)+'" alt=""><span class="small">'+esc(f.name)
+     +'</span> <button class="ghost" type="button" onclick="clearPick(\'feat\')">clear</button>'
+    :'<span class="none">none (fully random) &mdash; pick one in the Pool tab</span>';
+  const p=pool.find(c=>c.name===pin);
+  byid('pinpick').innerHTML=p
+    ?'<img src="'+thumb(p.name)+'" alt=""><span class="small">'+esc(p.name)
+     +'</span> <button class="ghost" type="button" onclick="clearPick(\'pin\')">clear</button>'
+    :'<span class="none">nothing pinned</span>';
+}
+function clearPick(kind){
+  if(kind==='feat') feat=null; else pin=null;
+  renderPicks();
+}
+
+byid('grid').addEventListener('click',e=>{
+  const b=e.target.closest('.cell');
   if(!b) return;
-  removeFile(decodeURIComponent(b.dataset.name));
+  openSheet(b.dataset.name);
 });
+function openSheet(name){
+  sel=name;
+  const c=pool.find(x=>x.name===name)||{name:name,size:0};
+  byid('sheetimg').src=thumb(name);
+  byid('sheetname').textContent=name;
+  let meta=mb(c.size);
+  if(feat===name) meta+=' &middot; featured';
+  if(pin===name) meta+=' &middot; pinned';
+  byid('sheetmeta').innerHTML=meta;
+  byid('sheet').style.display='block';
+  renderGrid();
+}
+function closeSheet(){
+  sel=null;
+  byid('sheet').style.display='none';
+  renderGrid();
+}
+function useAs(kind){
+  if(!sel) return;
+  if(kind==='pin'&&!pool.some(c=>c.name===sel&&c.pinnable)){
+    byid('sheetmeta').innerHTML='<span style="color:var(--warn)">'
+      +'that file is not pinnable</span>';
+    return;
+  }
+  if(kind==='feat') feat=sel; else { pin=sel; setMode('pin'); }
+  renderPicks();
+  show('build');
+}
+async function removeSel(){
+  if(!sel) return;
+  const name=sel;
+  if(!confirm('Remove '+name+' from the pool?')) return;
+  closeSheet();
+  try{
+    const r=await fetch('/delete',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name})});
+    const j=await r.json();
+    if(!r.ok)
+      byid('upmsg').innerHTML='<b style="color:var(--bad)">Remove failed: '
+        +esc(j.error||r.status)+'</b>';
+    if(feat===name) feat=null;
+    if(pin===name) pin=null;
+  }catch(e){}
+  loadPool();
+}
+
 async function upload(){
-  const inp=document.getElementById('files');
-  const msg=document.getElementById('upmsg');
-  if(!inp.files.length){msg.innerHTML='<b style="color:#ff9">Pick files first.</b>';return;}
+  const inp=byid('files'), msg=byid('upmsg');
+  if(!inp.files.length){
+    msg.innerHTML='<b style="color:var(--warn)">Pick files first.</b>'; return;
+  }
   const names=[...inp.files].map(f=>f.name);
   const fd=new FormData();
   for(const f of inp.files) fd.append('file',f);
-  document.getElementById('up').disabled=true;
-  msg.innerHTML='Uploading '+names.length+' file(s)...';
+  byid('up').disabled=true;
+  msg.innerHTML='Uploading '+names.length+' file(s), '+
+    names.map(esc).join(', ')+' &hellip;';
   try{
     const r=await fetch('/upload',{method:'POST',body:fd});
     const j=await r.json();
-    document.getElementById('up').disabled=false;
-    if(!r.ok){msg.innerHTML='<b style="color:#f66">Upload failed: '+(j.error||r.status)+'</b>';return;}
-    const saved=(j.saved||[]).map(s=>s.name);
-    const total=j.pool_count;
-    let html=saved.length
-      ?'<b style="color:#6f6">Added to pool: '+saved.join(', ')+'</b>'
-      :'<b style="color:#f66">The server saved none of those files.</b> '
-      +'<span class="small">Try fewer or smaller files.</span>';
-    html+='<br><span class="small">Pool is now '+total+' files.</span>';
-    if(j.skipped&&j.skipped.length){
-      html+='<br><span style="color:#ff9">Skipped (not a video/still): '+j.skipped.join(', ')+'</span>';
+    if(!r.ok){
+      msg.innerHTML='<b style="color:var(--bad)">Upload failed: '
+        +esc(j.error||('HTTP '+r.status))+'</b>';
+    }else{
+      const saved=(j.saved||[]).map(s=>s.name);
+      let html=saved.length
+        ?'<b style="color:var(--ok)">Added to pool: '+saved.map(esc).join(', ')+'</b>'
+        :'<b style="color:var(--bad)">The server saved none of those files.</b> '
+         +'<span class="small">Try fewer or smaller files.</span>';
+      html+='<br><span class="small">Pool is now '+(j.pool_count||0)+' files.</span>';
+      if(j.skipped&&j.skipped.length)
+        html+='<br><span style="color:var(--warn)">Skipped (not a video/still): '
+          +j.skipped.map(esc).join(', ')+'</span>';
+      msg.innerHTML=html;
     }
-    msg.innerHTML=html;
   }catch(e){
-    document.getElementById('up').disabled=false;
-    msg.innerHTML='<b style="color:#f66">Upload failed: '+e+'</b>';
+    msg.innerHTML='<b style="color:var(--bad)">Upload failed: '+esc(e)
+      +'</b> <span class="small">The connection dropped before the file '
+      +'arrived whole. Try one or two files at a time.</span>';
   }
+  byid('up').disabled=false;
   inp.value='';
   loadPool();
 }
-async function removeFile(name){
-  if(!confirm('Remove '+name+' from the pool?')) return;
-  await fetch('/delete',{method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({name})});
-  loadPool();
+
+async function loadRecents(){
+  let list=[];
+  try{
+    const r=await fetch('/recents'); list=await r.json();
+  }catch(e){}
+  byid('recents').innerHTML=list.map(c=>{
+    const d=new Date(c.mtime*1000).toLocaleString();
+    const label=c.link?'<a href="'+esc(c.link)+'">'+esc(c.name)+'</a>':esc(c.name);
+    return '<div class="item"><img loading="lazy" decoding="async" '
+      +'src="/outthumb?name='+encodeURIComponent(c.name)+'" alt="">'
+      +'<div>'+label+'<br><span class="small">'+mb(c.size)+' &middot; '+d
+      +(c.link?'':' &middot; not indexed yet')+'</span></div></div>';
+  }).join('')||'<div class="small">none yet</div>';
 }
+
 async function start(){
-  const pinned=document.getElementById('usepin').checked;
+  const res=byid('result'), log=byid('log');
   let body;
-  if(pinned){
-    const pin=document.getElementById('pinfile').value;
-    if(!pin){
-      document.getElementById('result').textContent=
-        'Pick a pool file to pin first.';
-      return;
-    }
+  if(mode==='pin'){
+    if(!pin){ res.textContent='Pick the pin file in the Pool tab first.'; return; }
     body={pinned:true,
-      layout:document.getElementById('playout').value,
-      pin:pin,
-      pin_slot:document.getElementById('pinslot').value,
-      hold:parseInt(document.getElementById('hold').value)||15,
-      duration:parseInt(document.getElementById('duration').value)||120};
-  } else {
-    const n=document.getElementById('chunks').value||8;
-    const feat=document.getElementById('featured').value||null;
-    body={chunks:parseInt(n), featured:feat};
+      layout:byid('playout').value, pin:pin,
+      pin_slot:byid('pinslot').value,
+      hold:parseInt(byid('hold').value,10)||15,
+      duration:parseInt(byid('duration').value,10)||120};
+  }else{
+    body={chunks:parseInt(byid('chunks').value,10)||8, featured:feat};
   }
-  document.getElementById('go').disabled=true;
-  document.getElementById('result').textContent='Building...';
-  const log=document.getElementById('log');
+  byid('go').disabled=true;
+  res.textContent='Building...';
   log.style.display='block'; log.textContent='';
-  const r=await fetch('/build',{method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify(body)});
-  const j=await r.json(); job=j.id;
-  timer=setInterval(poll,2000);
+  try{
+    const r=await fetch('/build',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body)});
+    const j=await r.json();
+    if(!r.ok){
+      res.textContent='Could not start: '+(j.error||r.status);
+      byid('go').disabled=false; return;
+    }
+    job=j.id;
+    clearInterval(timer);
+    timer=setInterval(poll,2000);
+  }catch(e){
+    res.textContent='Could not start the build: '+e;
+    byid('go').disabled=false;
+  }
 }
 async function poll(){
-  const r=await fetch('/status?id='+job); const j=await r.json();
-  const log=document.getElementById('log');
-  log.textContent=j.log.join('');
+  let j;
+  try{
+    const r=await fetch('/status?id='+job); j=await r.json();
+  }catch(e){ return; }
+  const log=byid('log');
+  log.textContent=(j.log||[]).join('');
   log.scrollTop=log.scrollHeight;
   if(j.status==='running') return;
   clearInterval(timer);
-  document.getElementById('go').disabled=false;
-  const res=document.getElementById('result');
-  if(j.status==='done'&&j.link){
-    res.innerHTML='Done: <a href="'+j.link+'">'+j.output+'</a>';
-  } else if(j.status==='done_no_link'){
-    res.textContent='Built '+j.output+' but Jellyfin has not indexed it yet. Try again in a minute.';
-  } else {
-    res.textContent='Build failed -- see log.';
-  }
+  byid('go').disabled=false;
+  const res=byid('result');
+  if(j.status==='done'&&j.link)
+    res.innerHTML='Done: <a href="'+esc(j.link)+'">'+esc(j.output)+'</a>';
+  else if(j.status==='done_no_link')
+    res.textContent='Built '+j.output+' but Jellyfin has not indexed it yet. '
+      +'Check the Recents tab in a minute.';
+  else
+    res.textContent='Build failed -- see the log above.';
   loadRecents();
-  loadPool();
 }
-loadRecents();
+
+fillSlots(); info();
 loadPool();
-</script></body></html>
+</script>
+</body></html>
 """
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Every response below declares a Content-Length, so the socket can
+    # be reused. The grid asks for a lot of thumbnails at once and one
+    # connection each is slow on a phone.
+    protocol_version = "HTTP/1.1"
+    # A client that stalls mid-upload must not hold a worker forever.
+    timeout = 120
+
     def log_message(self, *a):
         pass
+
+    def _empty(self, code=404):
+        """Bodyless response, with the length a keep-alive client
+        needs to know the response is over."""
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _bytes(self, data, ctype, cache=None):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if cache:
+            self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self._write_body(data)
 
     def _write_body(self, body):
         """A browser giving up mid-response is normal, not a bug --
@@ -693,8 +1029,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0) or 0)
         except ValueError:
+            self.close_connection = True
             return {}
-        if n <= 0 or n > 65536:
+        if n <= 0:
+            return {}
+        if n > 65536:
+            # Not ours. The body stays unread, so end this connection.
+            self.close_connection = True
             return {}
         try:
             return json.loads(self.rfile.read(n) or b"{}")
@@ -709,10 +1050,14 @@ class Handler(BaseHTTPRequestHandler):
         ctype = self.headers.get("Content-Type", "")
         m = re.search(r"boundary=([^;]+)", ctype)
         if not m:
+            # The body is still on the wire; do not reuse this socket.
+            self.close_connection = True
             self._json({"error": "need multipart boundary"}, 400)
             return
         spool, got = spool_body(self)
         if not got or got >= MAX_UPLOAD:
+            # A short read can leave bytes unread on the socket.
+            self.close_connection = True
             try:
                 os.remove(spool)
             except OSError:
@@ -795,19 +1140,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json(recent_comps())
         elif parsed.path == "/pool":
             self._json(pool_files())
+        elif parsed.path in ("/thumb", "/outthumb"):
+            q = urllib.parse.parse_qs(parsed.query)
+            base = POOL if parsed.path == "/thumb" else TNG
+            path = thumb_get(base, q.get("name", [""])[0])
+            if not path:
+                self._empty()
+                return
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                self._empty()
+                return
+            self._bytes(data, "image/jpeg", "public, max-age=86400")
         elif parsed.path == "/preview":
             q = urllib.parse.parse_qs(parsed.query)
             name = q.get("name", [None])[0]
             data, mime = preview_thumb(name)
             if data is None:
-                self.send_response(404)
-                self.end_headers()
+                self._empty()
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self._write_body(data)
+            self._bytes(data, mime)
         elif parsed.path == "/status":
             q = urllib.parse.parse_qs(parsed.query)
             job_id = q.get("id", [None])[0]
@@ -820,8 +1174,7 @@ class Handler(BaseHTTPRequestHandler):
                         "link": job.get("link"),
                         "output": job.get("output")})
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._empty()
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -843,8 +1196,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, 404)
             return
         if parsed.path != "/build":
-            self.send_response(404)
-            self.end_headers()
+            # A body here, if any, is left unread: end this connection.
+            self.close_connection = True
+            self._empty()
             return
         data = self._read_json()
         pinned = None
@@ -897,6 +1251,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if "--make-thumbs" in sys.argv:
+        make_thumbs()
+        raise SystemExit(0)
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"comp-ui listening on :{PORT}", flush=True)
     srv.serve_forever()
