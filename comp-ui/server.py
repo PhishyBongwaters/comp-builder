@@ -918,7 +918,7 @@ function esc(s){
 }
 function mb(b){return (b/1048576).toFixed(1)+' MB';}
 function byid(id){return document.getElementById(id);}
-function thumb(name){return '/thumb?name='+encodeURIComponent(name);}
+function thumb(name,mtime){return '/thumb?name='+encodeURIComponent(name)+(mtime?'&v='+Math.round(mtime*1000):'');}
 
 function show(which){
   for(const t of ['build','pool','recents']){
@@ -975,19 +975,19 @@ function renderGrid(){
   byid('grid').innerHTML=pool.map(c=>
     '<button type="button" class="cell'+(sel===c.name?' sel':'')
     +'" data-name="'+esc(c.name)+'">'
-    +'<img loading="lazy" decoding="async" src="'+thumb(c.name)+'" alt="">'
+    +'<img loading="lazy" decoding="async" src="'+thumb(c.name,c.mtime)+'" alt="">'
     +'<span class="nm">'+esc(c.name)+'</span></button>'
   ).join('')||'<div class="small">pool is empty &mdash; add clips or stills above</div>';
 }
 function renderPicks(){
   const f=pool.find(c=>c.name===feat);
   byid('featpick').innerHTML=f
-    ?'<img src="'+thumb(f.name)+'" alt=""><span class="small">'+esc(f.name)
+    ?'<img src="'+thumb(f.name,f.mtime)+'" alt=""><span class="small">'+esc(f.name)
      +'</span> <button class="ghost" type="button" onclick="clearPick(\'feat\')">clear</button>'
     :'<span class="none">none (fully random) &mdash; pick one in the Pool tab</span>';
   const p=pool.find(c=>c.name===pin);
   byid('pinpick').innerHTML=p
-    ?'<img src="'+thumb(p.name)+'" alt=""><span class="small">'+esc(p.name)
+    ?'<img src="'+thumb(p.name,p.mtime)+'" alt=""><span class="small">'+esc(p.name)
      +'</span> <button class="ghost" type="button" onclick="clearPick(\'pin\')">clear</button>'
     :'<span class="none">nothing pinned</span>';
 }
@@ -1004,7 +1004,7 @@ byid('grid').addEventListener('click',e=>{
 function openSheet(name){
   sel=name;
   const c=pool.find(x=>x.name===name)||{name:name,size:0};
-  byid('sheetimg').src=thumb(name);
+  byid('sheetimg').src=thumb(name,c.mtime);
   byid('sheetname').textContent=name;
   let meta=mb(c.size);
   if(feat===name) meta+=' &middot; featured';
@@ -1096,7 +1096,7 @@ async function loadRecents(){
     const d=new Date(c.mtime*1000).toLocaleString();
     const label=c.link?'<a href="'+esc(c.link)+'">'+esc(c.name)+'</a>':esc(c.name);
     return '<div class="item"><img loading="lazy" decoding="async" '
-      +'src="/outthumb?name='+encodeURIComponent(c.name)+'" alt="">'
+      +'src="/outthumb?name='+encodeURIComponent(c.name)+'&v='+Math.round(c.mtime*1000)+'" alt="">'
       +'<div>'+label+'<br><span class="small">'+mb(c.size)+' &middot; '+d
       +(c.link?'':' &middot; not indexed yet')+'</span></div></div>';
   }).join('')||'<div class="small">none yet</div>';
