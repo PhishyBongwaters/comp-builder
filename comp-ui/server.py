@@ -12,6 +12,8 @@ Port 8097. No login -- Tailscale/LAN only, not public.
 """
 import hashlib
 import json
+import math
+import random
 import mmap
 import os
 import re
@@ -149,6 +151,7 @@ def safe_pool_name(name):
 
 
 def pool_files():
+    idx = pool_index_map()
     out = []
     try:
         # Newest first, so a fresh upload shows at the top of the
@@ -159,15 +162,329 @@ def pool_files():
                         reverse=True):
             p = os.path.join(POOL, f)
             if os.path.isfile(p):
-                out.append({"name": f,
-                            "size": os.path.getsize(p),
-                            "mtime": os.path.getmtime(p),
-                            # Excluded names are never pinnable.
-                            "pinnable": f not in EXCLUDED_NAMES})
+                entry = {"name": f,
+                         "size": os.path.getsize(p),
+                         "mtime": os.path.getmtime(p),
+                         # Excluded names are never pinnable.
+                         "pinnable": f not in EXCLUDED_NAMES}
+                entry.update(idx.get(f, {}))
+                out.append(entry)
     except Exception:
         pass
     return out
 
+
+
+# ---------------------------------------------------------------- pool index
+# What each pool file is (clip/still/gif, length) and what happens in
+# it (act tags, intensity 1-5), so a story session can be built along
+# an arc -- slow start to intense finish -- instead of picked at
+# random. SQLite beside this file. Auto-tagged from filenames on scan;
+# Rob's corrections from the UI (source='rob') are never overwritten
+# by a rescan. Coverage gaps (thin intensities, missing acts) are
+# reported so new clips can be sourced to fill them.
+INDEX_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "pool.db")
+SPEC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "specs")
+FFPROBE = "/home/phishy/.local/jellyfin/usr/lib/jellyfin-ffmpeg/ffprobe"
+index_lock = threading.Lock()
+
+STILL_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+# Filename keyword -> (act tag, intensity it implies). A file's
+# intensity is the highest any matched keyword implies.
+ACT_KEYWORDS = [
+    ("tease", "tease", 1), ("strip", "tease", 1),
+    ("dance", "tease", 1), ("poolside", "tease", 1),
+    ("solo", "solo", 1), ("sports-bra", "tease", 2),
+    ("blowjob", "oral", 2), ("titfuck", "titfuck", 2),
+    ("tit-fuck", "titfuck", 2), ("handjob", "handjob", 2),
+    ("groping", "groping", 2), ("theater", "public", 2),
+    ("nurse", "roleplay", 2), ("edging", "edging", 3),
+    ("deepthroat", "deepthroat", 3), ("throat", "deepthroat", 3),
+    ("fucking", "fucking", 3), ("doggystyle", "fucking", 3),
+    ("hotwife", "hotwife", 3), ("cuckold", "hotwife", 3),
+    ("blindfold", "blindfold", 3), ("taboo", "taboo", 3),
+    ("stepdad", "taboo", 3), ("stepmom", "taboo", 3),
+    ("gagging", "deepthroat", 4), ("gangbang", "gangbang", 4),
+    ("4on1", "gangbang", 4), ("rough", "rough", 4),
+    ("cumshot", "cumshot", 5), ("facial", "facial", 5),
+    ("creampie", "creampie", 5), ("cum", "cumshot", 4),
+    ("load", "cumshot", 4),
+]
+FINISH_ACTS = {"facial", "cumshot", "creampie"}
+CORE_ACTS = ["tease", "oral", "deepthroat", "titfuck", "fucking",
+             "gangbang", "facial", "cumshot"]
+
+
+def auto_tags(name):
+    """(acts, intensity) guessed from a filename. Intensity defaults
+    to 3 when nothing matches; acts is then empty (untagged)."""
+    low = name.lower().replace("_", "-")
+    acts, intensity = [], 0
+    for kw, act, level in ACT_KEYWORDS:
+        if kw in low:
+            if act not in acts:
+                acts.append(act)
+            intensity = max(intensity, level)
+    return acts, (intensity or 3)
+
+
+def probe_file(path):
+    """kind/duration/dimensions for one pool file via ffprobe.
+    Stills get duration None. Never raises."""
+    ext = os.path.splitext(path)[1].lower()
+    kind = "still" if ext in STILL_EXTS else (
+        "gif" if ext == ".gif" else "clip")
+    out = {"kind": kind, "duration": None, "width": None,
+           "height": None}
+    env = dict(os.environ, LD_LIBRARY_PATH=FFMPEG_LIB)
+    try:
+        r = subprocess.run(
+            [FFPROBE, "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,width,height",
+             "-of", "json", path],
+            capture_output=True, text=True, timeout=20, env=env)
+        data = json.loads(r.stdout or "{}")
+        dur = (data.get("format") or {}).get("duration")
+        if dur and kind != "still":
+            out["duration"] = round(float(dur), 1)
+        for s in data.get("streams") or []:
+            if s.get("width"):
+                out["width"] = s["width"]
+                out["height"] = s.get("height")
+                break
+    except Exception:
+        pass
+    return out
+
+
+def _index_conn():
+    conn = sqlite3.connect(INDEX_DB)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS pool_index ("
+        "name TEXT PRIMARY KEY, kind TEXT, duration REAL, "
+        "width INTEGER, height INTEGER, acts TEXT, "
+        "intensity INTEGER, source TEXT, size INTEGER, mtime REAL)")
+    return conn
+
+
+def index_pool():
+    """Scan the pool into the index. New/changed files are probed and
+    auto-tagged; rows Rob corrected keep their acts/intensity. Rows
+    for deleted files are dropped. Returns the indexed count."""
+    with index_lock:
+        conn = _index_conn()
+        try:
+            rows = {r[0]: r for r in conn.execute(
+                "SELECT name, size, mtime, source FROM pool_index")}
+            seen = set()
+            for f in os.listdir(POOL):
+                p = os.path.join(POOL, f)
+                if not os.path.isfile(p):
+                    continue
+                seen.add(f)
+                size, mtime = os.path.getsize(p), os.path.getmtime(p)
+                old = rows.get(f)
+                if old and old[1] == size and abs(old[2] - mtime) < 1:
+                    continue
+                info = probe_file(p)
+                acts, intensity = auto_tags(f)
+                if info["kind"] == "still":
+                    # A still has no act; filename words like "load"
+                    # would only confuse the grid.
+                    acts, intensity = [], None
+                if old and old[3] == "rob":
+                    conn.execute(
+                        "UPDATE pool_index SET kind=?, duration=?, "
+                        "width=?, height=?, size=?, mtime=? "
+                        "WHERE name=?",
+                        (info["kind"], info["duration"], info["width"],
+                         info["height"], size, mtime, f))
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO pool_index VALUES "
+                        "(?,?,?,?,?,?,?,?,?,?)",
+                        (f, info["kind"], info["duration"],
+                         info["width"], info["height"],
+                         ",".join(acts), intensity, "auto",
+                         size, mtime))
+            for name in rows:
+                if name not in seen:
+                    conn.execute(
+                        "DELETE FROM pool_index WHERE name=?", (name,))
+            conn.commit()
+            return len(seen)
+        finally:
+            conn.close()
+
+
+def pool_index_map():
+    """{name: index fields} for merging into /pool. Empty on error."""
+    try:
+        with index_lock:
+            conn = _index_conn()
+            try:
+                out = {}
+                for r in conn.execute(
+                        "SELECT name, kind, duration, width, height, "
+                        "acts, intensity, source FROM pool_index"):
+                    out[r[0]] = {
+                        "kind": r[1], "duration": r[2],
+                        "width": r[3], "height": r[4],
+                        "acts": [a for a in (r[5] or "").split(",")
+                                 if a],
+                        "intensity": r[6], "tag_source": r[7]}
+                return out
+            finally:
+                conn.close()
+    except Exception:
+        return {}
+
+
+def set_tags(name, acts, intensity):
+    """Rob's correction from the UI. Marked source='rob' so rescans
+    never overwrite it."""
+    acts = [a.strip().lower() for a in acts if a and a.strip()][:8]
+    with index_lock:
+        conn = _index_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE pool_index SET acts=?, intensity=?, "
+                "source='rob' WHERE name=?",
+                (",".join(acts), intensity, name))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def coverage():
+    """Pool coverage by kind/intensity/act, plus the gaps worth
+    sourcing clips for: thin intensity bands, missing core acts,
+    untagged clips."""
+    idx = pool_index_map()
+    clips = [v for v in idx.values() if v["kind"] in ("clip", "gif")]
+    by_intensity = {str(i): 0 for i in range(1, 6)}
+    by_act, untagged = {}, 0
+    for v in clips:
+        if v["intensity"] in range(1, 6):
+            by_intensity[str(v["intensity"])] += 1
+        if not v["acts"]:
+            untagged += 1
+        for a in v["acts"]:
+            by_act[a] = by_act.get(a, 0) + 1
+    gaps = []
+    for i in range(1, 6):
+        n = by_intensity[str(i)]
+        if n < 3:
+            gaps.append("intensity %d is thin (%d clip%s)"
+                        % (i, n, "" if n == 1 else "s"))
+    for a in CORE_ACTS:
+        if not by_act.get(a):
+            gaps.append("no %s clips" % a)
+    if untagged:
+        gaps.append("%d clip%s untagged (numeric names -- tag them "
+                    "in the Pool tab)" % (untagged,
+                                          "" if untagged == 1 else "s"))
+    return {"clips": len(clips),
+            "stills": sum(1 for v in idx.values()
+                          if v["kind"] == "still"),
+            "by_intensity": by_intensity, "by_act": by_act,
+            "untagged": untagged, "gaps": gaps}
+
+
+# Session arcs: target intensity by position t in [0, 1].
+ARCS = {
+    "slow-build": lambda t: 1.0 + 4.0 * t,
+    "steady": lambda t: 3.0 + 1.0 * t,
+    "waves": lambda t: 3.0 + 1.6 * math.sin(
+        t * math.pi * 5 - math.pi / 2),
+}
+
+
+def pick_story(names_wanted, arc):
+    """Choose clips along the arc: intensity closest to target,
+    unused first, no same primary act back-to-back, and the last
+    chunk lands on a finish act when the pool has one."""
+    idx = pool_index_map()
+    cands = [(n, v) for n, v in idx.items()
+             if v["kind"] in ("clip", "gif")
+             and os.path.isfile(os.path.join(POOL, n))]
+    if not cands:
+        return []
+    curve = ARCS.get(arc, ARCS["slow-build"])
+    picks, used, prev_act = [], set(), None
+    for i in range(names_wanted):
+        t = i / max(1, names_wanted - 1)
+        target = curve(t)
+        last = i == names_wanted - 1
+
+        def score(item):
+            name, v = item
+            s = abs((v["intensity"] or 3) - target)
+            if name in used:
+                s += 2.0
+            primary = v["acts"][0] if v["acts"] else None
+            if primary and primary == prev_act:
+                s += 1.5
+            if last:
+                if FINISH_ACTS & set(v["acts"]):
+                    s -= 2.0
+                s += abs((v["intensity"] or 3) - 5) * 0.5
+            return s + random.random() * 0.3
+
+        name, v = min(cands, key=score)
+        picks.append(name)
+        used.add(name)
+        prev_act = v["acts"][0] if v["acts"] else None
+    return picks
+
+
+def write_story_spec(picks, layout):
+    """Timeline spec for build_comp.py. Names with spaces get a
+    symlink in the spec dir (the spec parser splits on whitespace).
+    Triple centres rotate through the pool stills."""
+    os.makedirs(SPEC_DIR, exist_ok=True)
+    idx = pool_index_map()
+    stills = [n for n, v in idx.items() if v["kind"] == "still"
+              and os.path.isfile(os.path.join(POOL, n))]
+    random.shuffle(stills)
+
+    def ref(name):
+        if " " not in name:
+            return name
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+        link = os.path.join(SPEC_DIR, safe)
+        try:
+            if os.path.islink(link) or os.path.exists(link):
+                os.remove(link)
+            os.symlink(os.path.join(POOL, name), link)
+        except OSError:
+            pass
+        return safe
+
+    lines = []
+    if layout == "double":
+        for i in range(0, len(picks) - 1, 2):
+            lines.append("double %s %s"
+                         % (ref(picks[i]), ref(picks[i + 1])))
+        if len(picks) % 2:
+            lines.append("single %s" % ref(picks[-1]))
+    elif layout == "triple" and stills:
+        for i, name in enumerate(picks):
+            lines.append("triple %s %s"
+                         % (ref(name), ref(stills[i % len(stills)])))
+    else:
+        lines = ["single %s" % ref(n) for n in picks]
+    spec = os.path.join(
+        SPEC_DIR, "story-%s.spec"
+        % datetime.now().strftime("%Y%m%d-%H%M%S"))
+    with open(spec, "w") as f:
+        f.write("# story session, %d chunks, layout %s\n"
+                % (len(lines), layout))
+        f.write("\n".join(lines) + "\n")
+    return spec
 
 def spool_body(handler, limit=MAX_UPLOAD):
     """Stream the request body to a temp file and return (path, bytes).
@@ -569,14 +886,20 @@ def list_build_logs(limit=20):
         return []
 
 
-def run_build(job_id, chunks, featured=None, pinned=None):
+def run_build(job_id, chunks, featured=None, pinned=None, story=None):
     """Build one random comp, then resolve its Jellyfin link.
     `pinned` is a dict {layout, pin, pin_slot, hold, duration} for
     a pinned-panel build, which calls build_comp.py directly (same
     code path as the CLI) instead of make_random.sh."""
     job = jobs[job_id]
     out_name = "random-" + datetime.now().strftime("%Y%m%d-%H%M") + ".mp4"
-    if pinned:
+    if story:
+        out_name = story["out_name"]
+        cmd = ["python3", "-u", "/home/phishy/build_comp.py",
+               "--spec", story["spec"],
+               "--clips-dir", POOL, "--images-dir", POOL,
+               "--output", os.path.join(TNG, out_name)]
+    elif pinned:
         cmd = ["python3", "-u", "/home/phishy/build_comp.py", "random",
                "--layout", pinned["layout"],
                "--pin", pinned["pin"],
@@ -629,7 +952,7 @@ def run_build(job_id, chunks, featured=None, pinned=None):
         lf = None
     # Build done. Find the file, then its Jellyfin Id.
     path = os.path.join(TNG, out_name)
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) and not pinned and not story:
         # make_random.sh names by minute; fall back to newest random.
         cands = sorted(
             (f for f in os.listdir(TNG)
@@ -689,7 +1012,8 @@ def recent_comps():
     try:
         files = sorted(
             (f for f in os.listdir(TNG)
-             if f.startswith("random-") and f.endswith(".mp4")),
+             if (f.startswith("random-") or f.startswith("story-"))
+             and f.endswith(".mp4")),
             key=lambda f: os.path.getmtime(os.path.join(TNG, f)),
             reverse=True)[:10]
         for f in files:
@@ -780,6 +1104,12 @@ box-shadow:0 -8px 24px #0009}
 .sheetacts button{flex:1 1 130px;min-height:50px;font-size:16px;border-radius:12px;
 border:1px solid var(--line);background:#262626;color:var(--fg)}
 .sheetacts button.bad{background:#3a1414;border-color:#5a2020;color:var(--bad)}
+.sub{font-size:16px;margin:22px 0 4px}
+.cell .meta{display:block;font-size:11px;padding:0 6px 6px;color:var(--mut);
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tagrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.tagrow input[type=text]{flex:1 1 180px;font-size:15px;padding:8px;min-height:44px}
+.tagrow select{min-height:44px;padding:8px}
 @media (orientation:landscape){
  .grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
  .cell img,.cell .ph{height:112px}
@@ -792,6 +1122,7 @@ border:1px solid var(--line);background:#262626;color:var(--fg)}
 <div class="tabs">
   <button id="tab-build" class="on" onclick="show('build')">Build</button>
   <button id="tab-pool" onclick="show('pool')">Pool <span id="poolcount"></span></button>
+  <button id="tab-story" onclick="show('story')">Story</button>
   <button id="tab-recents" onclick="show('recents')">Recents</button>
 </div>
 
@@ -882,6 +1213,58 @@ Thumbnails are made once and cached.</div>
   <div class="grid" id="grid"></div>
 </section>
 
+<section id="sec-story">
+  <div class="small" id="coverage">Reading the pool index&hellip;</div>
+
+  <h2 class="sub">Automatic session</h2>
+  <div class="row">
+    <span class="lbl">Length</span>
+    <div class="stepper">
+      <button type="button" onclick="step('sminutes',-1)">&minus;</button>
+      <input id="sminutes" type="number" value="6" min="1" max="30"
+ inputmode="numeric" onchange="clamp('sminutes',1,30)">
+      <button type="button" onclick="step('sminutes',1)">+</button>
+    </div>
+    <span class="small">minutes, 15s a chunk</span>
+  </div>
+  <div class="row">
+    <span class="lbl">Arc</span>
+    <select id="sarc">
+      <option value="slow-build" selected>slow start &rarr; intense finish</option>
+      <option value="steady">steady, already warmed up</option>
+      <option value="waves">edging waves</option>
+    </select>
+  </div>
+  <div class="row">
+    <span class="lbl">Layout</span>
+    <select id="slayout">
+      <option value="single" selected>single (full screen)</option>
+      <option value="double">double (two clips)</option>
+      <option value="triple">triple (clip + still centre)</option>
+    </select>
+  </div>
+  <button class="big" id="sgo" onclick="storyStart('auto')">Build the session</button>
+
+  <h2 class="sub">Build it yourself</h2>
+  <div class="small">Tap clips below to add them to the session in
+order. Each one is a 15s chunk.</div>
+  <div class="list" id="session"></div>
+  <div class="row">
+    <span class="lbl">Layout</span>
+    <select id="mlayout">
+      <option value="single" selected>single (full screen)</option>
+      <option value="double">double (two clips)</option>
+      <option value="triple">triple (clip + still centre)</option>
+    </select>
+    <button class="ghost" type="button" onclick="session=[];renderSession()">Clear</button>
+  </div>
+  <button class="big" id="mgo" onclick="storyStart('manual')">Build my session</button>
+  <div class="grid" id="storygrid"></div>
+
+  <div class="result" id="sresult"></div>
+  <div class="log" id="slog" style="display:none"></div>
+</section>
+
 <section id="sec-recents">
   <div class="small">Newest comps in <code>tng-vialle/</code>. The link
 opens the item in Jellyfin.</div>
@@ -895,6 +1278,20 @@ opens the item in Jellyfin.</div>
       <div id="sheetname"></div>
       <div class="small" id="sheetmeta"></div>
     </div>
+  </div>
+  <div class="tagrow">
+    <input type="text" id="tagacts" placeholder="acts, comma separated"
+ autocomplete="off">
+    <select id="tagint">
+      <option value="">intensity</option>
+      <option value="1">1 tease</option>
+      <option value="2">2 warm</option>
+      <option value="3">3 building</option>
+      <option value="4">4 intense</option>
+      <option value="5">5 finish</option>
+    </select>
+    <button class="ghost" type="button" onclick="saveTags()">Save tags</button>
+    <span class="small" id="tagmsg"></span>
   </div>
   <div class="sheetacts">
     <button type="button" onclick="useAs('feat')">Feature it</button>
@@ -921,12 +1318,13 @@ function byid(id){return document.getElementById(id);}
 function thumb(name,mtime){return '/thumb?name='+encodeURIComponent(name)+(mtime?'&v='+Math.round(mtime*1000):'');}
 
 function show(which){
-  for(const t of ['build','pool','recents']){
+  for(const t of ['build','pool','story','recents']){
     byid('sec-'+t).classList.toggle('on',t===which);
     byid('tab-'+t).classList.toggle('on',t===which);
   }
   closeSheet();
   if(which==='recents') loadRecents();
+  if(which==='story') loadStory();
 }
 function setMode(m){
   mode=m;
@@ -969,14 +1367,17 @@ async function loadPool(){
     pool=await r.json();
   }catch(e){ pool=[]; }
   byid('poolcount').textContent='('+pool.length+')';
-  renderGrid(); renderPicks();
+  renderGrid(); renderPicks(); renderStoryGrid();
 }
 function renderGrid(){
   byid('grid').innerHTML=pool.map(c=>
     '<button type="button" class="cell'+(sel===c.name?' sel':'')
     +'" data-name="'+esc(c.name)+'">'
     +'<img loading="lazy" decoding="async" src="'+thumb(c.name,c.mtime)+'" alt="">'
-    +'<span class="nm">'+esc(c.name)+'</span></button>'
+    +'<span class="nm">'+esc(c.name)+'</span>'
+    +'<span class="meta">'+dur(c.duration)+' '+pips(c.intensity)
+    +(c.acts&&c.acts.length?' '+esc(c.acts.join(', ')):'')
+    +'</span></button>'
   ).join('')||'<div class="small">pool is empty &mdash; add clips or stills above</div>';
 }
 function renderPicks(){
@@ -1007,9 +1408,17 @@ function openSheet(name){
   byid('sheetimg').src=thumb(name,c.mtime);
   byid('sheetname').textContent=name;
   let meta=mb(c.size);
+  if(c.kind) meta+=' &middot; '+esc(c.kind);
+  if(c.duration) meta+=' &middot; '+dur(c.duration);
+  if(c.intensity) meta+=' &middot; '+pips(c.intensity);
+  if(c.acts&&c.acts.length) meta+=' &middot; '+esc(c.acts.join(', '));
   if(feat===name) meta+=' &middot; featured';
   if(pin===name) meta+=' &middot; pinned';
   byid('sheetmeta').innerHTML=meta;
+  byid('tagacts').value=(c.acts||[]).join(', ');
+  byid('tagint').value=c.intensity||'';
+  byid('tagmsg').textContent=c.tag_source==='rob'
+    ?'your tags':'auto-tagged -- correct them here';
   byid('sheet').style.display='block';
   renderGrid();
 }
@@ -1129,31 +1538,32 @@ async function start(){
     }
     job=j.id;
     clearInterval(timer);
-    timer=setInterval(poll,2000);
+    timer=setInterval(()=>poll('result','log',['go']),2000);
   }catch(e){
     res.textContent='Could not start the build: '+e;
     byid('go').disabled=false;
   }
 }
-async function poll(){
+async function poll(resId,logId,btnIds){
+  const enable=()=>btnIds.forEach(id=>byid(id).disabled=false);
   let j;
   try{
     const r=await fetch('/status?id='+job); j=await r.json();
     if(j.error){
-      clearInterval(timer); byid('go').disabled=false;
-      byid('result').textContent='This page lost track of the build ('
+      clearInterval(timer); enable();
+      byid(resId).textContent='This page lost track of the build ('
         +j.error+'). The comp may still be built -- check the Recents '
         'tab, or /logs for the saved build logs.';
       loadRecents(); return;
     }
   }catch(e){ return; }
-  const log=byid('log');
+  const log=byid(logId);
   log.textContent=(j.log||[]).join('');
   log.scrollTop=log.scrollHeight;
   if(j.status==='running') return;
   clearInterval(timer);
-  byid('go').disabled=false;
-  const res=byid('result');
+  enable();
+  const res=byid(resId);
   const saved=j.log_file?' <a href="/logfile?id='
     +encodeURIComponent(j.log_file)+'">saved log</a>':'';
   if(j.status==='done'&&j.link)
@@ -1168,6 +1578,135 @@ async function poll(){
     res.innerHTML='Build failed -- see the log above.'+saved;
   loadRecents();
 }
+
+
+// ---- story sessions ----
+let session=[];
+function pips(n){
+  if(!n) return '';
+  return '●'.repeat(n)+'○'.repeat(5-n);
+}
+function dur(s){
+  if(s==null) return '';
+  s=Math.round(s);
+  return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+}
+async function loadStory(){
+  renderSession();
+  renderStoryGrid();
+  try{
+    const r=await fetch('/coverage');
+    const c=await r.json();
+    const bands=[1,2,3,4,5].map(i=>
+      i+': '+(c.by_intensity[i]||0)).join(' &middot; ');
+    let html='<b>'+c.clips+' clips</b>, '+c.stills+' stills indexed. '
+      +'Intensity '+bands+'.';
+    if(c.gaps&&c.gaps.length)
+      html+='<br><span style="color:var(--warn)">Gaps: '
+        +c.gaps.map(esc).join('; ')
+        +'.</span> <span class="small">Ask Data to source clips '
+        +'for a gap and they land in the pool tagged.</span>';
+    else
+      html+='<br><span style="color:var(--ok)">No coverage gaps.</span>';
+    byid('coverage').innerHTML=html;
+  }catch(e){
+    byid('coverage').textContent='Could not read the pool index.';
+  }
+}
+function renderStoryGrid(){
+  const clips=pool.filter(c=>c.kind==='clip'||c.kind==='gif');
+  byid('storygrid').innerHTML=clips.map(c=>
+    '<button type="button" class="cell" data-add="'+esc(c.name)+'">'
+    +'<img loading="lazy" decoding="async" src="'+thumb(c.name,c.mtime)+'" alt="">'
+    +'<span class="nm">'+esc(c.name)+'</span>'
+    +'<span class="meta">'+dur(c.duration)+' '+pips(c.intensity)
+    +(c.acts&&c.acts.length?' '+esc(c.acts.join(', ')):'')
+    +'</span></button>'
+  ).join('')||'<div class="small">no clips indexed yet</div>';
+}
+function renderSession(){
+  byid('session').innerHTML=session.map((name,i)=>{
+    const c=pool.find(x=>x.name===name)||{name:name};
+    return '<div class="item"><img src="'+thumb(name,c.mtime)+'" alt="">'
+      +'<div style="flex:1"><b>'+(i+1)+'.</b> '+esc(name)
+      +'<br><span class="small">'+dur(c.duration)+' '+pips(c.intensity)
+      +(c.acts&&c.acts.length?' '+esc(c.acts.join(', ')):'')
+      +'</span></div>'
+      +'<button class="ghost" type="button" onclick="moveItem('+i+',-1)">&uarr;</button>'
+      +'<button class="ghost" type="button" onclick="moveItem('+i+',1)">&darr;</button>'
+      +'<button class="ghost" type="button" onclick="session.splice('+i+',1);renderSession()">&times;</button>'
+      +'</div>';
+  }).join('')||'<div class="small">session is empty &mdash; tap clips below</div>';
+}
+function moveItem(i,d){
+  const j=i+d;
+  if(j<0||j>=session.length) return;
+  [session[i],session[j]]=[session[j],session[i]];
+  renderSession();
+}
+async function storyStart(mode){
+  const res=byid('sresult'), log=byid('slog');
+  let body;
+  if(mode==='manual'){
+    if(!session.length){ res.textContent='Add some clips first.'; return; }
+    body={mode:'manual', items:session.slice(),
+          layout:byid('mlayout').value};
+  }else{
+    body={mode:'auto',
+          minutes:parseInt(byid('sminutes').value,10)||6,
+          arc:byid('sarc').value,
+          layout:byid('slayout').value};
+  }
+  byid('sgo').disabled=true; byid('mgo').disabled=true;
+  res.textContent='Building the session...';
+  log.style.display='block'; log.textContent='';
+  try{
+    const r=await fetch('/story',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body)});
+    const j=await r.json();
+    if(!r.ok){
+      res.textContent='Could not start: '+(j.error||r.status);
+      byid('sgo').disabled=false; byid('mgo').disabled=false;
+      return;
+    }
+    job=j.id;
+    if(j.picks&&j.picks.length)
+      res.innerHTML='Session: '+j.picks.map(esc).join(' &rarr; ')
+        +'<br>Building...';
+    clearInterval(timer);
+    timer=setInterval(()=>poll('sresult','slog',['sgo','mgo']),2000);
+  }catch(e){
+    res.textContent='Could not start the build: '+e;
+    byid('sgo').disabled=false; byid('mgo').disabled=false;
+  }
+}
+async function saveTags(){
+  if(!sel) return;
+  const acts=byid('tagacts').value.split(',').map(a=>a.trim())
+    .filter(Boolean);
+  const intensity=parseInt(byid('tagint').value,10)||null;
+  try{
+    const r=await fetch('/tag',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:sel, acts:acts,
+                           intensity:intensity})});
+    const j=await r.json();
+    byid('tagmsg').textContent=r.ok
+      ?'Saved. Rescans will not overwrite your tags.'
+      :'Save failed: '+(j.error||r.status);
+    if(r.ok) loadPool();
+  }catch(e){
+    byid('tagmsg').textContent='Save failed: '+e;
+  }
+}
+
+byid('storygrid').addEventListener('click',e=>{
+  const b=e.target.closest('[data-add]');
+  if(!b) return;
+  session.push(b.dataset.add);
+  renderSession();
+});
 
 fillSlots(); info();
 loadPool();
@@ -1303,6 +1842,8 @@ class Handler(BaseHTTPRequestHandler):
         if not saved and not skipped:
             self._json({"error": "no file part found in the upload"}, 400)
             return
+        if saved:
+            threading.Thread(target=index_pool, daemon=True).start()
         self._json({"saved": saved, "skipped": skipped,
                     "pool_count": len(pool_files())})
 
@@ -1329,6 +1870,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(recent_comps())
         elif parsed.path == "/pool":
             self._json(pool_files())
+        elif parsed.path == "/coverage":
+            self._json(coverage())
         elif parsed.path in ("/thumb", "/outthumb"):
             q = urllib.parse.parse_qs(parsed.query)
             base = POOL if parsed.path == "/thumb" else TNG
@@ -1380,6 +1923,56 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._empty()
 
+    def _story(self):
+        """Build a story session: auto (arc picks the clips) or
+        manual (Rob's ordered list). One 15s chunk per pick."""
+        data = self._read_json()
+        layout = str(data.get("layout", "single"))
+        if layout not in ("single", "double", "triple"):
+            self._json({"error": "bad layout"}, 400)
+            return
+        if data.get("mode") == "manual":
+            picks = []
+            for name in data.get("items") or []:
+                safe = safe_pool_name(name)
+                if safe and os.path.isfile(os.path.join(POOL, safe)):
+                    picks.append(safe)
+            picks = picks[:80]
+            if not picks:
+                self._json({"error": "pick at least one clip"}, 400)
+                return
+        else:
+            try:
+                minutes = float(data.get("minutes", 6))
+            except (TypeError, ValueError):
+                minutes = 6
+            minutes = max(1.0, min(30.0, minutes))
+            chunks = max(2, int(round(minutes * 4)))
+            wanted = chunks * 2 if layout == "double" else chunks
+            picks = pick_story(wanted, str(data.get("arc",
+                                                     "slow-build")))
+            if not picks:
+                self._json({"error": "no clips in the index yet -- "
+                                     "rescan the pool"}, 400)
+                return
+        spec = write_story_spec(picks, layout)
+        out_name = ("story-"
+                    + datetime.now().strftime("%Y%m%d-%H%M") + ".mp4")
+        job_id = str(int(time.time() * 1000))
+        with jobs_lock:
+            jobs[job_id] = {"status": "running", "log": [],
+                            "link": None, "output": None,
+                            "log_file": None}
+            save_jobs_locked()
+        t = threading.Thread(
+            target=run_build,
+            args=(job_id, 0, None, None,
+                  {"spec": spec, "out_name": out_name}),
+            daemon=True)
+        t.start()
+        self._json({"id": job_id, "picks": picks,
+                    "output": out_name})
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/upload":
@@ -1394,10 +1987,40 @@ class Handler(BaseHTTPRequestHandler):
             dest = os.path.join(POOL, name)
             if os.path.isfile(dest):
                 os.remove(dest)
+                threading.Thread(target=index_pool,
+                                 daemon=True).start()
                 self._json({"deleted": name,
                             "pool_count": len(pool_files())})
             else:
                 self._json({"error": "not found"}, 404)
+            return
+        if parsed.path == "/tag":
+            data = self._read_json()
+            name = safe_pool_name(data.get("name", ""))
+            if not name:
+                self._json({"error": "bad name"}, 400)
+                return
+            acts = data.get("acts") or []
+            if isinstance(acts, str):
+                acts = acts.split(",")
+            try:
+                intensity = int(data.get("intensity"))
+            except (TypeError, ValueError):
+                intensity = None
+            if intensity is not None and not 1 <= intensity <= 5:
+                self._json({"error": "intensity must be 1-5"}, 400)
+                return
+            if set_tags(name, acts, intensity):
+                self._json({"tagged": name})
+            else:
+                self._json({"error": "not in index yet"}, 404)
+            return
+        if parsed.path == "/rescan":
+            threading.Thread(target=index_pool, daemon=True).start()
+            self._json({"rescanning": True})
+            return
+        if parsed.path == "/story":
+            self._story()
             return
         if parsed.path != "/build":
             # A body here, if any, is left unread: end this connection.
@@ -1461,6 +2084,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     load_jobs()
     cleanup_stale_segments()
+    threading.Thread(target=index_pool, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"comp-ui listening on :{PORT}", flush=True)
     srv.serve_forever()
