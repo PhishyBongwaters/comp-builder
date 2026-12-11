@@ -151,7 +151,12 @@ def safe_pool_name(name):
 def pool_files():
     out = []
     try:
-        for f in sorted(os.listdir(POOL)):
+        # Newest first, so a fresh upload shows at the top of the
+        # grid instead of buried alphabetically among every file.
+        for f in sorted(os.listdir(POOL),
+                        key=lambda f: os.path.getmtime(
+                            os.path.join(POOL, f)),
+                        reverse=True):
             p = os.path.join(POOL, f)
             if os.path.isfile(p):
                 out.append({"name": f,
@@ -1305,6 +1310,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self._write_body(body)
@@ -1315,6 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
             body = PAGE.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self._write_body(body)
