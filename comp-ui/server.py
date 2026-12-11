@@ -294,7 +294,7 @@ def index_pool():
                     # A still has no act; filename words like "load"
                     # would only confuse the grid.
                     acts, intensity = [], None
-                if old and old[3] == "rob":
+                if old and old[3] in ("rob", "data"):
                     conn.execute(
                         "UPDATE pool_index SET kind=?, duration=?, "
                         "width=?, height=?, size=?, mtime=? "
@@ -342,17 +342,17 @@ def pool_index_map():
         return {}
 
 
-def set_tags(name, acts, intensity):
-    """Rob's correction from the UI. Marked source='rob' so rescans
-    never overwrite it."""
+def set_tags(name, acts, intensity, source="rob"):
+    """A tag correction (Rob's from the UI, or Data's frame-tagging).
+    Marked with its source so rescans never overwrite it."""
     acts = [a.strip().lower() for a in acts if a and a.strip()][:8]
     with index_lock:
         conn = _index_conn()
         try:
             cur = conn.execute(
                 "UPDATE pool_index SET acts=?, intensity=?, "
-                "source='rob' WHERE name=?",
-                (",".join(acts), intensity, name))
+                "source=? WHERE name=?",
+                (",".join(acts), intensity, source, name))
             conn.commit()
             return cur.rowcount > 0
         finally:
@@ -410,6 +410,7 @@ def pick_story(names_wanted, arc):
     idx = pool_index_map()
     cands = [(n, v) for n, v in idx.items()
              if v["kind"] in ("clip", "gif")
+             and "other" not in v["acts"]
              and os.path.isfile(os.path.join(POOL, n))]
     if not cands:
         return []
@@ -1417,8 +1418,9 @@ function openSheet(name){
   byid('sheetmeta').innerHTML=meta;
   byid('tagacts').value=(c.acts||[]).join(', ');
   byid('tagint').value=c.intensity||'';
-  byid('tagmsg').textContent=c.tag_source==='rob'
-    ?'your tags':'auto-tagged -- correct them here';
+  byid('tagmsg').textContent=c.tag_source==='rob'?'your tags'
+    :c.tag_source==='data'?'tagged by Data -- correct them here'
+    :'auto-tagged -- correct them here';
   byid('sheet').style.display='block';
   renderGrid();
 }
