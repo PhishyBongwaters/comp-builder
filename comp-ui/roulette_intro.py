@@ -14,7 +14,8 @@ CATEGORIES = [
     "hotwife", "blindfold", "handjob", "facial", "deepthroat",
     "gangbang", "rough", "gloryhole", "rimming", "creampie",
     "squirt", "lesbian", "solo", "anal", "public", "groping",
-    "roleplay", "taboo",
+    "roleplay", "taboo", "milf", "mature", "threesome",
+    "massage", "cosplay", "hentai",
 ]
 COLORS = [
     (214, 40, 90), (120, 40, 180), (30, 120, 200), (20, 160, 140),
