@@ -208,6 +208,7 @@ ACT_KEYWORDS = [
     ("gloryhole", "gloryhole", 3), ("glory-hole", "gloryhole", 3),
     ("rimming", "rimming", 2), ("squirt", "squirt", 3),
     ("anal", "anal", 4), ("lesbian", "lesbian", 3),
+    ("public", "public", 3),
     ("stepdad", "taboo", 3), ("stepmom", "taboo", 3),
     ("gagging", "deepthroat", 4), ("gangbang", "gangbang", 4),
     ("4on1", "gangbang", 4), ("rough", "rough", 4),
