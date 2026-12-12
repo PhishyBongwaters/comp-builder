@@ -48,6 +48,25 @@ ALLOWED_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".gif",
 # default -- mirrors EXCLUDED_NAMES in build_comp.py.
 EXCLUDED_NAMES = set()
 # Layout -> pin slots (panel names), in build order.
+# Roulette wheel: every act category in the pool index. Thin
+# categories build their nearest family session.
+ROULETTE_CATEGORIES = [
+    "cumshot", "oral", "tease", "edging", "titfuck", "fucking",
+    "hotwife", "blindfold", "handjob", "facial", "deepthroat",
+    "gangbang", "rough", "gloryhole", "rimming", "creampie",
+    "squirt", "lesbian", "solo", "anal", "public", "groping",
+    "roleplay", "taboo",
+]
+ROULETTE_FAMILY = {
+    "cumshot": "oral", "facial": "oral", "deepthroat": "oral",
+    "blindfold": "hotwife", "handjob": "edging", "rough": "gangbang",
+    "public": "gangbang", "rimming": "new", "creampie": "fucking",
+    "squirt": "new", "lesbian": "new", "solo": "new", "anal": "new",
+    "groping": "tease", "roleplay": "hotwife", "taboo": "hotwife",
+}
+COMP_UI_DIR = os.path.dirname(os.path.abspath(__file__))
+PMV_TRACK = os.path.join(COMP_UI_DIR, "pmv-track.mp4")
+PMV_PLAYLIST_ID = "7661706c7e50d4785c84d2aaf93309d7"
 PIN_SLOTS = {
     "single": ["only"],
     "double": ["left", "right"],
@@ -1017,7 +1036,8 @@ def recent_comps():
     try:
         files = sorted(
             (f for f in os.listdir(TNG)
-             if (f.startswith("random-") or f.startswith("story-"))
+             if (f.startswith(("random-", "story-", "roulette-",
+                              "pmv-style-")))
              and f.endswith(".mp4")),
             key=lambda f: os.path.getmtime(os.path.join(TNG, f)),
             reverse=True)[:10]
@@ -1034,6 +1054,134 @@ def recent_comps():
     except Exception:
         pass
     return out
+
+
+def _run_logged(job, cmd, env=None):
+    job["log"].append("$ %s\n" % " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            bufsize=1, env=env)
+    for line in proc.stdout:
+        job["log"].append(line)
+    proc.wait()
+    return proc.returncode
+
+
+def run_roulette(job_id, category):
+    """One-shot roulette video: wheel intro landing on `category`,
+    then that family's PMV session, joined into a single file."""
+    job = jobs[job_id]
+    family = ROULETTE_FAMILY.get(category, category)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    out_name = "roulette-%s-%s.mp4" % (category, stamp)
+    job["output"] = out_name
+    save_jobs()
+    env = dict(os.environ, LD_LIBRARY_PATH=FFMPEG_LIB)
+    try:
+        steps = [
+            ["python3", "-u",
+             os.path.join(COMP_UI_DIR, "roulette_intro.py"), category],
+            ["python3", "-u",
+             os.path.join(COMP_UI_DIR, "build_pmv_style.py"),
+             PMV_TRACK, family],
+        ]
+        for cmd in steps:
+            if _run_logged(job, cmd, env) != 0:
+                job["status"] = "failed"
+                job["log"].append("step failed: %s\n" % cmd[2])
+                save_jobs()
+                return
+        cands = sorted(
+            (f for f in os.listdir(TNG)
+             if f.startswith("pmv-style-%s-" % family)
+             and f.endswith(".mp4")),
+            key=lambda f: os.path.getmtime(os.path.join(TNG, f)))
+        if not cands:
+            job["status"] = "failed"
+            job["log"].append("family build produced no file\n")
+            save_jobs()
+            return
+        pmv = os.path.join(TNG, cands[-1])
+        out_path = os.path.join(TNG, out_name)
+        fc = ("[0:v]fps=30,scale=1280:720,setsar=1[v0];"
+              "[1:v]fps=30,scale=1280:720,setsar=1[v1];"
+              "[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[v][a]")
+        rc = _run_logged(job, [
+            FFMPEG, "-y", "-v", "error", "-i", "/tmp/roulette-intro.mp4",
+            "-i", pmv, "-filter_complex", fc, "-map", "[v]",
+            "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-b:a", "160k", out_path], env)
+        if rc != 0 or not os.path.isfile(out_path):
+            job["status"] = "failed"
+            job["log"].append("join failed\n")
+            save_jobs()
+            return
+    except Exception as e:
+        job["status"] = "failed"
+        job["log"].append("error: %s\n" % e)
+        save_jobs()
+        return
+    job["log"].append("built, resolving Jellyfin link...\n")
+    item_id = None
+    for attempt in range(JF_PASSES):
+        if attempt:
+            restart_jellyfin(job)
+        else:
+            trigger_scan(job)
+        for _ in range(JF_POLLS):
+            item_id = jf_item_id(out_name)
+            if item_id:
+                break
+            time.sleep(JF_GAP)
+        if item_id:
+            break
+    if item_id:
+        job["link"] = "%s/web/index.html#!/details?id=%s" % (JF_URL,
+                                                             item_id)
+        _append_playlist(job, item_id)
+        job["status"] = "done"
+    else:
+        job["status"] = "done_no_link"
+    save_jobs()
+
+
+def _append_playlist(job, item_id):
+    try:
+        import urllib.request
+        conn = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
+        key = conn.execute(
+            "SELECT AccessToken FROM ApiKeys LIMIT 1").fetchone()[0]
+        conn.close()
+        req = urllib.request.Request(
+            "%s/Playlists/%s/Items?ids=%s&userId=%s"
+            % (JF_LOCAL, PMV_PLAYLIST_ID, item_id, USER_ID),
+            data=b"", method="POST",
+            headers={"Authorization": 'MediaBrowser Token="%s"' % key,
+                     "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=30).read()
+        job["log"].append("appended to PMV Style Sessions\n")
+    except Exception as e:
+        job["log"].append("playlist append failed: %s\n" % e)
+
+
+def existing_roulette(category):
+    """Newest already-built video for a roulette category: a
+    roulette one-shot for it first, else its family session."""
+    family = ROULETTE_FAMILY.get(category, category)
+    for prefix in ("roulette-%s-" % category,
+                   "pmv-style-%s-" % family):
+        cands = sorted(
+            (f for f in os.listdir(TNG)
+             if f.startswith(prefix) and f.endswith(".mp4")),
+            key=lambda f: os.path.getmtime(os.path.join(TNG, f)))
+        if cands:
+            name = cands[-1]
+            item_id = jf_item_id(name)
+            return {"output": name, "category": category,
+                    "link": ("%s/web/index.html#!/details?id=%s"
+                             % (JF_URL, item_id)) if item_id else None}
+    return None
 
 
 PAGE = r"""<!DOCTYPE html>
@@ -1128,6 +1276,7 @@ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   <button id="tab-build" class="on" onclick="show('build')">Build</button>
   <button id="tab-pool" onclick="show('pool')">Pool <span id="poolcount"></span></button>
   <button id="tab-story" onclick="show('story')">Story</button>
+  <button id="tab-roulette" onclick="show('roulette')">Roulette</button>
   <button id="tab-recents" onclick="show('recents')">Recents</button>
 </div>
 
@@ -1270,6 +1419,25 @@ order. Each one is a 15s chunk.</div>
   <div class="log" id="slog" style="display:none"></div>
 </section>
 
+<section id="sec-roulette">
+  <div class="small">Every category in the pool, one wheel. Spin it --
+where it lands is what you get: the wheel, the reveal, then the
+session, one video that just plays.</div>
+  <div style="text-align:center;margin:12px 0">
+    <canvas id="wheel" width="640" height="640"
+      style="max-width:92vw;height:auto"></canvas>
+  </div>
+  <div class="row" style="justify-content:center">
+    <label class="small"><input type="checkbox" id="buildfree">
+    Build-free: just play an existing session, no building</label>
+  </div>
+  <button class="big" id="spin" onclick="spinWheel()">Spin the wheel</button>
+  <div class="result" id="rresult"></div>
+  <video id="rplayer" controls autoplay playsinline
+    style="display:none;width:100%;margin-top:10px;background:#000"></video>
+  <div class="log" id="rlog" style="display:none"></div>
+</section>
+
 <section id="sec-recents">
   <div class="small">Newest comps in <code>tng-vialle/</code>. The link
 opens the item in Jellyfin.</div>
@@ -1323,13 +1491,14 @@ function byid(id){return document.getElementById(id);}
 function thumb(name,mtime){return '/thumb?name='+encodeURIComponent(name)+(mtime?'&v='+Math.round(mtime*1000):'');}
 
 function show(which){
-  for(const t of ['build','pool','story','recents']){
+  for(const t of ['build','pool','story','roulette','recents']){
     byid('sec-'+t).classList.toggle('on',t===which);
     byid('tab-'+t).classList.toggle('on',t===which);
   }
   closeSheet();
   if(which==='recents') loadRecents();
   if(which==='story') loadStory();
+  if(which==='roulette') drawWheel(wheelRot);
 }
 function setMode(m){
   mode=m;
@@ -1716,6 +1885,120 @@ byid('storygrid').addEventListener('click',e=>{
 
 fillSlots(); info();
 loadPool();
+
+// ---- category roulette ----
+const CATS=['cumshot','oral','tease','edging','titfuck','fucking',
+ 'hotwife','blindfold','handjob','facial','deepthroat','gangbang',
+ 'rough','gloryhole','rimming','creampie','squirt','lesbian','solo',
+ 'anal','public','groping','roleplay','taboo'];
+const WCOLORS=['#d6285a','#7828b4','#1e78c8','#14a08c','#e68c1e',
+ '#be1e32','#5a3cc8','#1eaa5a'];
+let wheelRot=0, spinning=false;
+function drawWheel(rot){
+  const cv=byid('wheel'); if(!cv) return;
+  const ctx=cv.getContext('2d'), cx=320, cy=320, r=300;
+  const step=Math.PI*2/CATS.length;
+  ctx.clearRect(0,0,640,640);
+  for(let i=0;i<CATS.length;i++){
+    const a0=rot+i*step-step/2-Math.PI/2, a1=a0+step;
+    ctx.beginPath(); ctx.moveTo(cx,cy);
+    ctx.arc(cx,cy,r,a0,a1); ctx.closePath();
+    ctx.fillStyle=WCOLORS[i%WCOLORS.length]; ctx.fill();
+    ctx.strokeStyle='#0f0a19'; ctx.lineWidth=2; ctx.stroke();
+    ctx.save(); ctx.translate(cx,cy); ctx.rotate(rot+i*step-Math.PI/2);
+    ctx.textAlign='right'; ctx.fillStyle='#fff';
+    ctx.font='bold 19px system-ui,sans-serif';
+    ctx.shadowColor='#000'; ctx.shadowBlur=3;
+    ctx.fillText(CATS[i].toUpperCase(), r-14, 7);
+    ctx.restore();
+  }
+  ctx.beginPath(); ctx.arc(cx,cy,62,0,Math.PI*2);
+  ctx.fillStyle='#140c23'; ctx.fill();
+  ctx.strokeStyle='#ffd25a'; ctx.lineWidth=4; ctx.stroke();
+  ctx.fillStyle='#ffdc78'; ctx.textAlign='center';
+  ctx.font='bold 24px system-ui,sans-serif';
+  ctx.fillText('SPIN',cx,cy+8);
+  ctx.beginPath();
+  ctx.moveTo(cx-18,6); ctx.lineTo(cx+18,6); ctx.lineTo(cx,48);
+  ctx.closePath(); ctx.fillStyle='#ffd75a'; ctx.fill();
+  ctx.strokeStyle='#000'; ctx.lineWidth=2; ctx.stroke();
+}
+async function spinWheel(){
+  if(spinning) return;
+  spinning=true; byid('spin').disabled=true;
+  byid('rplayer').style.display='none';
+  const idx=Math.floor(Math.random()*CATS.length);
+  const cat=CATS[idx], step=Math.PI*2/CATS.length;
+  const start=wheelRot;
+  const target=start - (start%(Math.PI*2)) + Math.PI*2*6 - idx*step;
+  const t0=performance.now(), dur=7000;
+  byid('rresult').textContent='Spinning...';
+  await new Promise(res=>{
+    function frame(now){
+      const t=Math.min(1,(now-t0)/dur);
+      const e=1-Math.pow(1-t,4);
+      wheelRot=start+(target-start)*e;
+      drawWheel(wheelRot);
+      if(t<1) requestAnimationFrame(frame); else res();
+    }
+    requestAnimationFrame(frame);
+  });
+  if(byid('buildfree').checked){
+    byid('rresult').innerHTML='<b>'+cat.toUpperCase()+'!</b> Finding a built session...';
+    try{
+      const r=await fetch('/roulette/existing?category='+encodeURIComponent(cat));
+      const j=await r.json();
+      if(j.error) throw new Error(j.error);
+      byid('rresult').innerHTML='<b>'+cat.toUpperCase()+'</b> -- playing '+esc(j.output)+
+        (j.link?' <a href="'+j.link+'" target="_blank">Open in Jellyfin</a>':'');
+      const v=byid('rplayer');
+      v.src='/video?name='+encodeURIComponent(j.output);
+      v.style.display='block';
+      v.play().catch(()=>{});
+    }catch(e){
+      byid('rresult').textContent=e.message;
+    }
+    spinning=false; byid('spin').disabled=false;
+    return;
+  }
+  byid('rresult').innerHTML='<b>'+cat.toUpperCase()+'!</b> Building your one-shot video (about 6 minutes)...';
+  try{
+    const r=await fetch('/roulette',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({category:cat})});
+    const j=await r.json();
+    if(j.error) throw new Error(j.error);
+    pollRoulette(j.id,cat);
+  }catch(e){
+    byid('rresult').textContent='Failed: '+e.message;
+    spinning=false; byid('spin').disabled=false;
+  }
+}
+async function pollRoulette(id,cat){
+  const log=byid('rlog'); log.style.display='block';
+  while(true){
+    await new Promise(r=>setTimeout(r,5000));
+    let j;
+    try{ j=await (await fetch('/status?id='+id)).json(); }
+    catch(e){ continue; }
+    log.textContent=(j.log||[]).slice(-14).join('');
+    log.scrollTop=log.scrollHeight;
+    if(j.status==='done'||j.status==='done_no_link'){
+      byid('rresult').innerHTML='<b>'+cat.toUpperCase()+'</b> is ready.'+
+        (j.link?' <a href="'+j.link+'" target="_blank">Open in Jellyfin</a>':'');
+      const v=byid('rplayer');
+      v.src='/video?name='+encodeURIComponent(j.output);
+      v.style.display='block';
+      v.play().catch(()=>{});
+      break;
+    }
+    if(j.status==='failed'){
+      byid('rresult').textContent='Build failed -- see the log.';
+      break;
+    }
+  }
+  spinning=false; byid('spin').disabled=false;
+}
 </script>
 </body></html>
 """
@@ -1872,6 +2155,57 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self._write_body(body)
+        elif parsed.path == "/video":
+            q = urllib.parse.parse_qs(parsed.query)
+            name = os.path.basename(q.get("name", [""])[0])
+            path = os.path.join(TNG, name)
+            if not name.endswith(".mp4") or not os.path.isfile(path):
+                self._empty()
+                return
+            size = os.path.getsize(path)
+            start, end = 0, size - 1
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes="):
+                try:
+                    a, _, b = rng[6:].partition("-")
+                    start = int(a) if a else 0
+                    end = int(b) if b else size - 1
+                except ValueError:
+                    start, end = 0, size - 1
+            end = min(end, size - 1)
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            if rng:
+                self.send_header("Content-Range",
+                                 "bytes %d-%d/%d" % (start, end, size))
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            with open(path, "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(262144, left))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        break
+                    left -= len(chunk)
+        elif parsed.path == "/roulette/existing":
+            q = urllib.parse.parse_qs(parsed.query)
+            category = q.get("category", [""])[0]
+            if category not in ROULETTE_CATEGORIES:
+                self._json({"error": "bad category"}, 400)
+                return
+            found = existing_roulette(category)
+            if not found:
+                self._json({"error": "no built session for %s yet -- "
+                                     "spin with build on" % category},
+                           404)
+                return
+            self._json(found)
         elif parsed.path == "/recents":
             self._json(recent_comps())
         elif parsed.path == "/pool":
@@ -2027,6 +2361,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/story":
             self._story()
+            return
+        if parsed.path == "/roulette":
+            data = self._read_json()
+            category = str(data.get("category", ""))
+            if category not in ROULETTE_CATEGORIES:
+                self._json({"error": "bad category"}, 400)
+                return
+            job_id = str(int(time.time() * 1000))
+            with jobs_lock:
+                jobs[job_id] = {"status": "running", "log": [],
+                                "link": None, "output": None,
+                                "log_file": None}
+                save_jobs_locked()
+            threading.Thread(target=run_roulette,
+                             args=(job_id, category),
+                             daemon=True).start()
+            self._json({"id": job_id, "category": category})
             return
         if parsed.path != "/build":
             # A body here, if any, is left unread: end this connection.
