@@ -1166,22 +1166,20 @@ def _append_playlist(job, item_id):
 
 
 def existing_roulette(category):
-    """Newest already-built video for a roulette category: a
-    roulette one-shot for it first, else its family session."""
-    family = ROULETTE_FAMILY.get(category, category)
-    for prefix in ("roulette-%s-" % category,
-                   "pmv-style-%s-" % family):
-        cands = sorted(
-            (f for f in os.listdir(TNG)
-             if f.startswith(prefix) and f.endswith(".mp4")),
-            key=lambda f: os.path.getmtime(os.path.join(TNG, f)))
-        if cands:
-            name = cands[-1]
-            item_id = jf_item_id(name)
-            return {"output": name, "category": category,
-                    "link": ("%s/web/index.html#!/details?id=%s"
-                             % (JF_URL, item_id)) if item_id else None}
-    return None
+    """A random existing pool clip tagged with this category.
+    Build-free mode plays it directly -- no session, no build."""
+    idx = pool_index_map()
+    cands = [name for name, v in idx.items()
+             if category in v["acts"]
+             and name.lower().endswith((".mp4", ".mov", ".webm"))
+             and os.path.isfile(os.path.join(POOL, name))]
+    if not cands:
+        return None
+    import random as _random
+    name = _random.choice(cands)
+    return {"output": name, "category": category,
+            "url": "/poolvideo?name=" + urllib.parse.quote(name),
+            "link": None}
 
 
 PAGE = r"""<!DOCTYPE html>
@@ -1429,7 +1427,7 @@ session, one video that just plays.</div>
   </div>
   <div class="row" style="justify-content:center">
     <label class="small"><input type="checkbox" id="buildfree">
-    Build-free: just play an existing session, no building</label>
+    Build-free: just play an existing clip from that genre</label>
   </div>
   <button class="big" id="spin" onclick="spinWheel()">Spin the wheel</button>
   <div class="result" id="rresult"></div>
@@ -1944,7 +1942,7 @@ async function spinWheel(){
     requestAnimationFrame(frame);
   });
   if(byid('buildfree').checked){
-    byid('rresult').innerHTML='<b>'+cat.toUpperCase()+'!</b> Finding a built session...';
+    byid('rresult').innerHTML='<b>'+cat.toUpperCase()+'!</b> Picking a clip...';
     try{
       const r=await fetch('/roulette/existing?category='+encodeURIComponent(cat));
       const j=await r.json();
@@ -1952,7 +1950,7 @@ async function spinWheel(){
       byid('rresult').innerHTML='<b>'+cat.toUpperCase()+'</b> -- playing '+esc(j.output)+
         (j.link?' <a href="'+j.link+'" target="_blank">Open in Jellyfin</a>':'');
       const v=byid('rplayer');
-      v.src='/video?name='+encodeURIComponent(j.output);
+      v.src=j.url||('/video?name='+encodeURIComponent(j.output));
       v.style.display='block';
       v.play().catch(()=>{});
     }catch(e){
@@ -2155,11 +2153,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self._write_body(body)
-        elif parsed.path == "/video":
+        elif parsed.path in ("/video", "/poolvideo"):
             q = urllib.parse.parse_qs(parsed.query)
             name = os.path.basename(q.get("name", [""])[0])
-            path = os.path.join(TNG, name)
-            if not name.endswith(".mp4") or not os.path.isfile(path):
+            base_dir = POOL if parsed.path == "/poolvideo" else TNG
+            path = os.path.join(base_dir, name)
+            if not name.lower().endswith((".mp4", ".mov", ".webm")) \
+                    or not os.path.isfile(path):
                 self._empty()
                 return
             size = os.path.getsize(path)
@@ -2201,8 +2201,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             found = existing_roulette(category)
             if not found:
-                self._json({"error": "no built session for %s yet -- "
-                                     "spin with build on" % category},
+                self._json({"error": "no pool clip tagged %s yet" % category},
                            404)
                 return
             self._json(found)
