@@ -206,6 +206,7 @@ ACT_KEYWORDS = [
     ("hotwife", "hotwife", 3), ("cuckold", "hotwife", 3),
     ("blindfold", "blindfold", 3), ("taboo", "taboo", 3),
     ("gloryhole", "gloryhole", 3), ("glory-hole", "gloryhole", 3),
+    ("rimming", "rimming", 2), ("squirt", "squirt", 3),
     ("stepdad", "taboo", 3), ("stepmom", "taboo", 3),
     ("gagging", "deepthroat", 4), ("gangbang", "gangbang", 4),
     ("4on1", "gangbang", 4), ("rough", "rough", 4),
