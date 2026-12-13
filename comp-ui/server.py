@@ -56,7 +56,8 @@ ROULETTE_CATEGORIES = [
     "gangbang", "rough", "gloryhole", "rimming", "creampie",
     "squirt", "lesbian", "solo", "anal", "public", "groping",
     "roleplay", "taboo", "milf", "mature", "threesome",
-    "massage", "cosplay", "hentai",
+    "massage", "cosplay", "hentai", "footjob", "bondage",
+    "shower", "pov", "latina", "ebony", "lingerie",
 ]
 ROULETTE_FAMILY = {
     "cumshot": "oral", "facial": "oral", "deepthroat": "oral",
@@ -65,7 +66,9 @@ ROULETTE_FAMILY = {
     "squirt": "new", "lesbian": "new", "solo": "new", "anal": "new",
     "groping": "tease", "roleplay": "hotwife", "taboo": "hotwife",
     "milf": "fucking", "mature": "fucking", "massage": "tease",
-    "cosplay": "hotwife",
+    "cosplay": "hotwife", "bondage": "gangbang",
+    "shower": "fucking", "latina": "fucking", "ebony": "fucking",
+    "lingerie": "tease",
 }
 COMP_UI_DIR = os.path.dirname(os.path.abspath(__file__))
 PMV_TRACK = os.path.join(COMP_UI_DIR, "pmv-track.mp4")
@@ -235,6 +238,11 @@ ACT_KEYWORDS = [
     ("cougar", "mature", 3), ("threesome", "threesome", 4),
     ("massage", "massage", 2), ("cosplay", "cosplay", 3),
     ("maid", "cosplay", 3), ("hentai", "hentai", 3),
+    ("footjob", "footjob", 3), ("bondage", "bondage", 4),
+    ("bdsm", "bondage", 4), ("shower", "shower", 3),
+    ("pov", "pov", 3), ("latina", "latina", 3),
+    ("ebony", "ebony", 3), ("stockings", "lingerie", 2),
+    ("lingerie", "lingerie", 2),
     ("stepdad", "taboo", 3), ("stepmom", "taboo", 3),
     ("gagging", "deepthroat", 4), ("gangbang", "gangbang", 4),
     ("4on1", "gangbang", 4), ("rough", "rough", 4),
@@ -1896,7 +1904,8 @@ const CATS=['cumshot','oral','tease','edging','titfuck','fucking',
  'hotwife','blindfold','handjob','facial','deepthroat','gangbang',
  'rough','gloryhole','rimming','creampie','squirt','lesbian','solo',
  'anal','public','groping','roleplay','taboo','milf',
- 'mature','threesome','massage','cosplay','hentai'];
+ 'mature','threesome','massage','cosplay','hentai','footjob',
+ 'bondage','shower','pov','latina','ebony','lingerie'];
 const WCOLORS=['#d6285a','#7828b4','#1e78c8','#14a08c','#e68c1e',
  '#be1e32','#5a3cc8','#1eaa5a'];
 let wheelRot=0, spinning=false;
