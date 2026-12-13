@@ -11,6 +11,7 @@ Standard library only. Run as the phishy user on Debian.
 Port 8097. No login -- Tailscale/LAN only, not public.
 """
 import hashlib
+import html as html_mod
 import json
 import math
 import random
@@ -242,7 +243,8 @@ ACT_KEYWORDS = [
     ("bdsm", "bondage", 4), ("shower", "shower", 3),
     ("pov", "pov", 3), ("latina", "latina", 3),
     ("ebony", "ebony", 3), ("stockings", "lingerie", 2),
-    ("lingerie", "lingerie", 2), ("youngadult", "youngadult", 3),
+    ("lingerie", "lingerie", 2), ("youngadult", "youngadult", 3), ("roleplay", "roleplay", 3),
+    ("nurse", "roleplay", 3), ("teacher", "roleplay", 3),
     ("stepdad", "taboo", 3), ("stepmom", "taboo", 3),
     ("gagging", "deepthroat", 4), ("gangbang", "gangbang", 4),
     ("4on1", "gangbang", 4), ("rough", "rough", 4),
@@ -1082,6 +1084,117 @@ def _run_logged(job, cmd, env=None):
     return proc.returncode
 
 
+
+PH_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+         "AppleWebKit/537.36 (KHTML, like Gecko) "
+         "Chrome/120.0 Safari/537.36")
+
+
+def _ph_mp4_url(page):
+    idx = page.find('"mediaDefinitions"')
+    if idx < 0:
+        return None
+    try:
+        defs, _ = json.JSONDecoder().raw_decode(
+            page[page.find("[", idx):])
+    except ValueError:
+        return None
+    cands = [d for d in defs
+             if d.get("format") == "mp4" and d.get("videoUrl")]
+    cands.sort(key=lambda d: int(d.get("quality", "0") or 0))
+    return html_mod.unescape(cands[0]["videoUrl"]) if cands else None
+
+
+def run_add_url(job_id, viewkey):
+    """Download one Pornhub video into the pool by viewkey.
+
+    Same route as the hand-run downloader: fetch the watch page,
+    pull the lowest-quality mp4 definition (240p, pool-sized),
+    download rate-limited, chop the 4s Pornhub logo intro, name
+    the file from the page title so auto-tagging works, rescan.
+    """
+    job = jobs[job_id]
+    ref = "https://www.pornhub.com/view_video.php?viewkey=" + viewkey
+    tmpdir = tempfile.mkdtemp(prefix="addurl-")
+    try:
+        page_path = os.path.join(tmpdir, "page.html")
+        cookie = os.path.join(tmpdir, "cookies.txt")
+        subprocess.run(["curl", "-s", "-A", PH_UA, "-c", cookie,
+                        ref, "-o", page_path], timeout=120)
+        with open(page_path, encoding="utf-8", errors="ignore") as f:
+            page = f.read()
+        gm = _ph_mp4_url(page)
+        if not gm:
+            raise RuntimeError("no mp4 definition on the page "
+                               "(bad viewkey, or Pornhub changed)")
+        defs_path = os.path.join(tmpdir, "defs.json")
+        subprocess.run(["curl", "-s", "-A", PH_UA, "-b", cookie,
+                        "-e", ref, gm, "-o", defs_path], timeout=120)
+        mp4 = None
+        try:
+            with open(defs_path, encoding="utf-8",
+                      errors="ignore") as f:
+                defs = json.load(f)
+            cands = [d for d in defs
+                     if d.get("format") == "mp4" and d.get("videoUrl")]
+            cands.sort(key=lambda d: int(d.get("quality", "0") or 0))
+            if cands:
+                mp4 = html_mod.unescape(cands[0]["videoUrl"])
+        except (ValueError, OSError):
+            pass
+        if not mp4:
+            mp4 = gm
+        m = re.search(r"<title>(.*?)</title>", page, re.S)
+        title = html_mod.unescape(m.group(1)).strip() if m else ""
+        title = re.sub(r"\s*-\s*Pornhub(\.com)?\s*$", "", title)
+        name = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:80]
+        if not name:
+            name = "pornhub-" + viewkey
+        name += ".mp4"
+        dest = os.path.join(POOL, name)
+        n = 2
+        while os.path.exists(dest):
+            dest = os.path.join(POOL, "%s-%d.mp4" % (name[:-4], n))
+            n += 1
+        job["log"].append("downloading %s\n" % os.path.basename(dest))
+        raw = os.path.join(tmpdir, "raw.mp4")
+        r = subprocess.run(
+            ["curl", "-s", "-L", "--limit-rate", "550k", "-A", PH_UA,
+             "-b", cookie, "-e", ref, "-o", raw, mp4],
+            timeout=3600)
+        if r.returncode != 0 or not os.path.isfile(raw) \
+                or os.path.getsize(raw) < 100000:
+            raise RuntimeError("download failed (curl %d)"
+                               % r.returncode)
+        ff = FFMPEG
+        env = dict(os.environ, LD_LIBRARY_PATH=FFMPEG_LIB)
+        tmp_out = os.path.join(POOL, ".addurl-" + os.path.basename(dest))
+        r = subprocess.run(
+            [ff, "-y", "-v", "error", "-i", raw, "-ss", "4",
+             "-c", "copy", "-avoid_negative_ts", "make_zero", tmp_out],
+            capture_output=True, text=True, env=env, timeout=600)
+        if r.returncode == 0 and os.path.getsize(tmp_out) > 100000:
+            os.replace(tmp_out, dest)
+        else:
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+            shutil.copyfile(raw, dest)
+        job["output"] = os.path.basename(dest)
+        job["url"] = "/poolvideo?name=" + urllib.parse.quote(
+            os.path.basename(dest))
+        job["status"] = "done"
+        job["log"].append("added %s (%d bytes)\n"
+                          % (os.path.basename(dest),
+                             os.path.getsize(dest)))
+        threading.Thread(target=index_pool, daemon=True).start()
+    except Exception as e:
+        job["status"] = "error"
+        job["log"].append("add-from-url failed: %s\n" % e)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        save_jobs()
+
+
 def run_roulette(job_id, category):
     """One-shot roulette video: wheel intro landing on `category`,
     then that family's PMV session, joined into a single file."""
@@ -1388,6 +1501,13 @@ text log: <a href="/logs" target="_blank">all build logs</a>.</div>
   <div class="poolbar">
     <input type="file" id="files" multiple accept="video/*,image/*,.gif">
     <button class="ghost" id="up" onclick="upload()">Add to pool</button>
+  </div>
+  <div class="poolbar" style="margin-top:8px">
+    <input type="url" id="phurl" placeholder="Paste a Pornhub link&hellip;"
+     autocomplete="off" style="flex:1 1 240px;font-size:15px;padding:10px;
+     min-height:44px;border-radius:10px;border:1px solid var(--line);
+     background:#1a1a1a;color:var(--fg)">
+    <button class="ghost" id="addurl" onclick="addUrl()">Add from URL</button>
   </div>
   <div class="msg" id="upmsg"></div>
   <div class="small" style="margin-top:8px">Tap a file for actions.
@@ -1700,6 +1820,37 @@ async function removeSel(){
   loadPool();
 }
 
+
+async function addUrl(){
+  const inp=byid('phurl'), msg=byid('upmsg');
+  const url=inp.value.trim();
+  if(!url){ msg.textContent='Paste a Pornhub link first.'; return; }
+  byid('addurl').disabled=true;
+  msg.textContent='Starting download\u2026';
+  try{
+    const r=await fetch('/addurl',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({url:url})});
+    const j=await r.json();
+    if(!r.ok){ msg.textContent=j.error||'Could not start.'; return; }
+    inp.value='';
+    for(;;){
+      await new Promise(res=>setTimeout(res,4000));
+      const s=await (await fetch('/status?id='+j.id)).json();
+      if(s.status==='done'){
+        msg.innerHTML='Added <b>'+esc(s.output)+'</b> to the pool.';
+        loadPool();
+        break;
+      }
+      if(s.status==='error'){
+        msg.textContent='Download failed -- check the link and retry.';
+        break;
+      }
+      msg.textContent='Downloading\u2026 (rate-limited, a few minutes)';
+    }
+  }catch(e){ msg.textContent='Add from URL failed: '+e; }
+  finally{ byid('addurl').disabled=false; }
+}
 async function upload(){
   const inp=byid('files'), msg=byid('upmsg');
   if(!inp.files.length){
@@ -2430,6 +2581,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"tagged": name})
             else:
                 self._json({"error": "not in index yet"}, 404)
+            return
+        if parsed.path == "/addurl":
+            data = self._read_json()
+            url = str(data.get("url", ""))
+            m = re.search(r"viewkey=([A-Za-z0-9]+)", url)
+            if not m and re.fullmatch(r"[A-Za-z0-9]{8,20}", url.strip()):
+                m = re.match(r"([A-Za-z0-9]+)", url.strip())
+            if not m or "pornhub" not in url.lower() and \
+                    not re.fullmatch(r"[A-Za-z0-9]{8,20}", url.strip()):
+                self._json({"error": "paste a Pornhub video link "
+                                     "(view_video.php?viewkey=...)"},
+                           400)
+                return
+            job_id = str(int(time.time() * 1000))
+            with jobs_lock:
+                jobs[job_id] = {"status": "running", "log": [],
+                                "link": None, "output": None,
+                                "log_file": None}
+                save_jobs_locked()
+            threading.Thread(target=run_add_url,
+                             args=(job_id, m.group(1)),
+                             daemon=True).start()
+            self._json({"id": job_id})
             return
         if parsed.path == "/rescan":
             threading.Thread(target=index_pool, daemon=True).start()
