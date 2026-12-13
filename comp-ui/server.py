@@ -1257,6 +1257,21 @@ padding:0;overflow:hidden;text-align:left;color:inherit}
 white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cell.sel{border-color:var(--acc)}
 .cell.sel .nm{color:var(--fg)}
+.cellwrap{position:relative}
+.cellwrap .cell{width:100%;height:100%}
+.playbtn{position:absolute;top:6px;right:6px;width:40px;height:40px;
+border-radius:50%;border:1px solid #fff8;background:#000a;color:#fff;
+font-size:17px;line-height:1;cursor:pointer;z-index:2}
+.player{position:fixed;inset:0;z-index:40;background:#000e;display:none;
+flex-direction:column}
+.player.on{display:flex}
+.player video,.player img{flex:1;min-height:0;width:100%;object-fit:contain;background:#000}
+.playerbar{display:flex;gap:10px;align-items:center;padding:10px 12px;
+background:#181818}
+.playerbar .nm{flex:1;font-size:14px;overflow:hidden;text-overflow:ellipsis;
+white-space:nowrap}
+.playerbar button{min-height:44px;padding:0 18px;border-radius:10px;
+border:1px solid var(--line);background:#262626;color:var(--fg);font-size:15px}
 .list{margin-top:12px;display:flex;flex-direction:column;gap:10px}
 .item{display:flex;gap:10px;align-items:center;background:#1a1a1a;
 border:1px solid var(--line);border-radius:10px;padding:8px}
@@ -1457,6 +1472,15 @@ opens the item in Jellyfin.</div>
   <div class="list" id="recents"></div>
 </section>
 
+<div class="player" id="player">
+  <video id="playervid" controls playsinline style="display:none"></video>
+  <img id="playerimg" alt="" style="display:none">
+  <div class="playerbar">
+    <span class="nm" id="playername"></span>
+    <button type="button" onclick="closePlayer()">Close</button>
+  </div>
+</div>
+
 <div class="sheet" id="sheet" style="display:none">
   <div class="sheethead">
     <img id="sheetimg" alt="">
@@ -1480,6 +1504,7 @@ opens the item in Jellyfin.</div>
     <span class="small" id="tagmsg"></span>
   </div>
   <div class="sheetacts">
+    <button type="button" onclick="playSel()">&#9654; Play</button>
     <button type="button" onclick="useAs('feat')">Feature it</button>
     <button type="button" onclick="useAs('pin')">Pin it</button>
     <button type="button" class="bad" onclick="removeSel()">Remove</button>
@@ -1558,13 +1583,15 @@ async function loadPool(){
 }
 function renderGrid(){
   byid('grid').innerHTML=pool.map(c=>
-    '<button type="button" class="cell'+(sel===c.name?' sel':'')
-    +'" data-name="'+esc(c.name)+'">'
+    '<div class="cellwrap"><button type="button" class="cell'
+    +(sel===c.name?' sel':'')+'" data-name="'+esc(c.name)+'">'
     +'<img loading="lazy" decoding="async" src="'+thumb(c.name,c.mtime)+'" alt="">'
     +'<span class="nm">'+esc(c.name)+'</span>'
     +'<span class="meta">'+dur(c.duration)+' '+pips(c.intensity)
     +(c.acts&&c.acts.length?' '+esc(c.acts.join(', ')):'')
     +'</span></button>'
+    +'<button type="button" class="playbtn" data-play="'+esc(c.name)
+    +'" aria-label="Play '+esc(c.name)+'">&#9654;</button></div>'
   ).join('')||'<div class="small">pool is empty &mdash; add clips or stills above</div>';
 }
 function renderPicks(){
@@ -1585,9 +1612,37 @@ function clearPick(kind){
 }
 
 byid('grid').addEventListener('click',e=>{
+  const pb=e.target.closest('[data-play]');
+  if(pb){ playPool(pb.dataset.play); return; }
   const b=e.target.closest('.cell');
   if(!b) return;
   openSheet(b.dataset.name);
+});
+function playPool(name){
+  const c=pool.find(x=>x.name===name)||{};
+  const vid=byid('playervid'), img=byid('playerimg');
+  byid('playername').textContent=name;
+  if(/\.(mp4|mov|webm)$/i.test(name)){
+    img.style.display='none'; img.removeAttribute('src');
+    vid.style.display='block';
+    vid.src='/poolvideo?name='+encodeURIComponent(name);
+    vid.play().catch(()=>{});
+  }else{
+    vid.pause(); vid.removeAttribute('src'); vid.style.display='none';
+    img.style.display='block';
+    img.src='/poolvideo?name='+encodeURIComponent(name);
+  }
+  byid('player').classList.add('on');
+}
+function playSel(){ if(sel) playPool(sel); }
+function closePlayer(){
+  const vid=byid('playervid');
+  vid.pause(); vid.removeAttribute('src'); vid.load();
+  byid('playerimg').removeAttribute('src');
+  byid('player').classList.remove('on');
+}
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape') closePlayer();
 });
 function openSheet(name){
   sel=name;
@@ -2175,7 +2230,8 @@ class Handler(BaseHTTPRequestHandler):
             name = os.path.basename(q.get("name", [""])[0])
             base_dir = POOL if parsed.path == "/poolvideo" else TNG
             path = os.path.join(base_dir, name)
-            if not name.lower().endswith((".mp4", ".mov", ".webm")) \
+            if not name.lower().endswith((".mp4", ".mov", ".webm",
+                    ".jpg", ".jpeg", ".png", ".gif", ".webp")) \
                     or not os.path.isfile(path):
                 self._empty()
                 return
@@ -2191,7 +2247,11 @@ class Handler(BaseHTTPRequestHandler):
                     start, end = 0, size - 1
             end = min(end, size - 1)
             self.send_response(206 if rng else 200)
-            self.send_header("Content-Type", "video/mp4")
+            mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                    ".png": "image/png", ".gif": "image/gif",
+                    ".webp": "image/webp"}.get(
+                        os.path.splitext(name)[1].lower(), "video/mp4")
+            self.send_header("Content-Type", mime)
             self.send_header("Accept-Ranges", "bytes")
             if rng:
                 self.send_header("Content-Range",
