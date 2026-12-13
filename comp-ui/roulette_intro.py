@@ -16,7 +16,7 @@ CATEGORIES = [
     "squirt", "lesbian", "solo", "anal", "public", "groping",
     "roleplay", "taboo", "milf", "mature", "threesome",
     "massage", "cosplay", "hentai", "footjob", "bondage",
-    "shower", "pov", "latina", "ebony", "lingerie",
+    "shower", "pov", "latina", "ebony", "lingerie", "youngadult",
 ]
 COLORS = [
     (214, 40, 90), (120, 40, 180), (30, 120, 200), (20, 160, 140),

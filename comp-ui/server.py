@@ -57,7 +57,7 @@ ROULETTE_CATEGORIES = [
     "squirt", "lesbian", "solo", "anal", "public", "groping",
     "roleplay", "taboo", "milf", "mature", "threesome",
     "massage", "cosplay", "hentai", "footjob", "bondage",
-    "shower", "pov", "latina", "ebony", "lingerie",
+    "shower", "pov", "latina", "ebony", "lingerie", "youngadult",
 ]
 ROULETTE_FAMILY = {
     "cumshot": "oral", "facial": "oral", "deepthroat": "oral",
@@ -242,7 +242,7 @@ ACT_KEYWORDS = [
     ("bdsm", "bondage", 4), ("shower", "shower", 3),
     ("pov", "pov", 3), ("latina", "latina", 3),
     ("ebony", "ebony", 3), ("stockings", "lingerie", 2),
-    ("lingerie", "lingerie", 2),
+    ("lingerie", "lingerie", 2), ("youngadult", "youngadult", 3),
     ("stepdad", "taboo", 3), ("stepmom", "taboo", 3),
     ("gagging", "deepthroat", 4), ("gangbang", "gangbang", 4),
     ("4on1", "gangbang", 4), ("rough", "rough", 4),
@@ -1905,7 +1905,7 @@ const CATS=['cumshot','oral','tease','edging','titfuck','fucking',
  'rough','gloryhole','rimming','creampie','squirt','lesbian','solo',
  'anal','public','groping','roleplay','taboo','milf',
  'mature','threesome','massage','cosplay','hentai','footjob',
- 'bondage','shower','pov','latina','ebony','lingerie'];
+ 'bondage','shower','pov','latina','ebony','lingerie','youngadult'];
 const WCOLORS=['#d6285a','#7828b4','#1e78c8','#14a08c','#e68c1e',
  '#be1e32','#5a3cc8','#1eaa5a'];
 let wheelRot=0, spinning=false;
